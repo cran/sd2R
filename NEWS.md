@@ -1,3 +1,26 @@
+# sd2R 0.2.1
+
+* **Diagnostic logging**: `sd_ctx()` now logs all behavioural parameters from R at startup, the resolved weight-residency mode (resident vs streamed when `offload_params_to_cpu`/`params_backend` put params on a different backend), and a running summary of weight data re-uploaded to the GPU each pass — making silent performance regimes visible.
+* FLUX.2 (Klein 4B) support via `model_type = "flux2"`, with auto-detection from tensors/filename.
+* New `llm_path` argument in `sd_ctx()` for LLM text encoders (Qwen3 for FLUX.2 Klein, Mistral-Small for full FLUX.2).
+* Inpainting: new `mask` argument in `sd_img2img()` regenerates only the masked region. Accepts a PNG path, a numeric matrix, or an SD image (white = generate). Works on plain SD/SDXL/FLUX 1/2 weights via the denoise mask. New helper `sd_load_mask()`.
+* Shiny GUI now shares `sd_generate()`'s auto-routing (CFG, VAE tiling, highres-fix), fixing FLUX.2 VAE-decode crashes.
+* New `meta_backend` argument in `sd_ctx()`: runs the diffusion model through the ggml meta backend for multi-GPU tensor split (a single model sharded across all GPUs). Requires ggmlR >= 0.7.8; falls back to the normal single-backend path otherwise. The Shiny GUI enables it automatically for FLUX.2.
+
+---
+
+# sd2R 0.2.0
+
+## Performance: VAE Decode
+
+* `vae_conv_direct` now defaults to `TRUE` — VAE decoder uses `GGML_OP_CONV_2D`
+  (direct convolution via `conv2d_mm.comp`) instead of the legacy IM2COL + MUL_MAT path.
+* On RX 9070 (RDNA4) with Vulkan coopmat (KHR): VAE decode 12.6s → 0.5s for 768×768.
+* All convolutions now run through the coopmat cm1 path (~16-17 TFLOPS/s) when
+  `coopmat_support` is available; scalar FMA fallback used otherwise.
+
+---
+
 # sd2R 0.1.9
 
 ## Shiny GUI

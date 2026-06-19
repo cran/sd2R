@@ -8,9 +8,39 @@
 #include <atomic>
 #include <mutex>
 #include "sd/stable-diffusion.h"
+#include "sd/sd2r_meta_backend.hpp"  // sd2R: meta backend (multi-GPU tensor split, behind a flag)
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// Atomically replace `dst` with `src` (a temp file just written). POSIX
+// rename() overwrites an existing target atomically, but Win32 std::rename()
+// FAILS when the target exists — which silently froze the live preview after
+// the first frame on Windows. Use MoveFileExA(MOVEFILE_REPLACE_EXISTING) there.
+// Returns true on success.
+static bool sd_atomic_replace(const char* src, const char* dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst,
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return std::rename(src, dst) == 0;
+#endif
+}
 
 // --- Verbose flag: controls log and progress output ---
 static bool r_sd_verbose = false;
+
+// --- Log-debug flag: when true, DEBUG-level messages are also written to the
+// async log file (used by the Shiny "generation log" diagnostic). Off by
+// default to keep the normal log quiet. ---
+static bool r_sd_log_debug = false;
 
 // --- Profiling: capture stage events from sd.cpp log messages ---
 static bool r_sd_profiling = false;
@@ -76,8 +106,14 @@ static void profile_parse_log(const std::string& msg) {
     else if (msg.find("get_learned_condition completed") != std::string::npos) {
         r_profile_events.push_back({"text_encode", "end", ts});
     }
-    // Sampling setup
-    else if (msg.find("sampling using ") != std::string::npos) {
+    // Sampling start. NOTE: sd.cpp emits "sampling using <method>" very early —
+    // before text encoding even runs (it is logged right after the denoiser is
+    // set up). Using it as the sampling start makes the "sampling" interval
+    // swallow the whole text_encode stage (observed: sampling 43.40s vs sd.cpp's
+    // own 31.49s, the 11.9s gap being text_encode). The real sampling loop only
+    // begins at "generating image:", which sd.cpp logs after
+    // get_learned_condition completes — anchor the start there instead.
+    else if (msg.find("generating image:") != std::string::npos) {
         r_profile_events.push_back({"sampling", "start", ts});
     }
     // Mode markers
@@ -127,10 +163,13 @@ static void r_sd_log_callback(sd_log_level_t level, const char* text, void* data
         profile_parse_log(msg);
     }
 
-    // When async: write to log file instead of R console
+    // When async: write to log file instead of R console.
+    // Append (not overwrite) so the full generation log accumulates. DEBUG
+    // lines (e.g. the Vulkan device list) are written only when the diagnostic
+    // log-debug flag is on.
     if (r_sd_async_running.load()) {
-        if (!r_sd_log_file.empty() && level != SD_LOG_DEBUG) {
-            FILE* fp = std::fopen(r_sd_log_file.c_str(), "w");
+        if (!r_sd_log_file.empty() && (level != SD_LOG_DEBUG || r_sd_log_debug)) {
+            FILE* fp = std::fopen(r_sd_log_file.c_str(), "a");
             if (fp) {
                 std::fprintf(fp, "%s\n", msg.c_str());
                 std::fclose(fp);
@@ -191,6 +230,18 @@ void sd_set_progress_file(std::string path) {
     r_sd_progress_file = path;
 }
 
+// Whether the meta backend (multi-GPU tensor split) was compiled into this
+// build, i.e. the ggml_backend_meta_device symbol was present in libggml.a at
+// configure time. Lets the R layer warn when meta_backend=TRUE is unsupported.
+// [[Rcpp::export]]
+bool sd_meta_backend_available() {
+#if defined(SD2R_HAVE_META_BACKEND)
+    return true;
+#else
+    return false;
+#endif
+}
+
 // [[Rcpp::export]]
 void sd_clear_progress_file() {
     if (!r_sd_progress_file.empty()) {
@@ -199,9 +250,74 @@ void sd_clear_progress_file() {
     }
 }
 
+// --- Preview callback: dump per-step decoded latent to PPM (diagnostic) ---
+// Writes the latest preview frame to a single file at r_sd_preview_path,
+// atomically: write to "<path>.tmp" then rename() over the target. rename() is
+// atomic on POSIX, so a reader polling the file never sees a half-written PPM.
+// Pure stdio, safe from the worker thread (no R API calls). PPM P6 = trivial
+// raw-RGB, no deps. Only the first frame is written (single-file semantics).
+static std::string r_sd_preview_path;
+
+static void r_sd_preview_callback(int step, int frame_count, sd_image_t* frames,
+                                  bool /*is_noisy*/, void* /*data*/) {
+    (void)step;
+    if (r_sd_preview_path.empty() || frames == nullptr || frame_count < 1) return;
+    const sd_image_t& img = frames[0];
+    if (!img.data || img.width == 0 || img.height == 0) return;
+
+    std::string tmp = r_sd_preview_path + ".tmp";
+    FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return;
+    // PPM P6 expects 3-channel RGB; expand/clamp channel count.
+    std::fprintf(fp, "P6\n%u %u\n255\n", img.width, img.height);
+    const uint32_t ch = img.channel;
+    for (size_t px = 0; px < (size_t)img.width * img.height; ++px) {
+        const uint8_t* p = img.data + px * ch;
+        uint8_t rgb[3] = {
+            p[0],
+            ch > 1 ? p[1] : p[0],
+            ch > 2 ? p[2] : p[0]
+        };
+        std::fwrite(rgb, 1, 3, fp);
+    }
+    std::fclose(fp);
+    // Atomic replace works cross-platform (POSIX rename / Win32 MoveFileEx).
+    // On failure the stale frame is left in place; the next step retries.
+    sd_atomic_replace(tmp.c_str(), r_sd_preview_path.c_str());
+}
+
+// [[Rcpp::export]]
+void sd_set_preview_dump(std::string path, std::string mode, int interval,
+                         bool denoised, bool noisy) {
+    r_sd_preview_path = path;
+    enum preview_t pm = str_to_preview(mode.c_str());
+    sd_set_preview_callback(r_sd_preview_callback, pm, interval,
+                            denoised, noisy, nullptr);
+}
+
+// [[Rcpp::export]]
+void sd_clear_preview_dump() {
+    if (!r_sd_preview_path.empty()) {
+        std::remove((r_sd_preview_path + ".tmp").c_str());
+    }
+    r_sd_preview_path.clear();
+    sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, false, false, nullptr);
+}
+
 // [[Rcpp::export]]
 void sd_set_log_file(std::string path) {
     r_sd_log_file = path;
+    // Truncate so each load/generation starts with a clean log (the callback
+    // appends from here on).
+    if (!r_sd_log_file.empty()) {
+        FILE* fp = std::fopen(r_sd_log_file.c_str(), "w");
+        if (fp) std::fclose(fp);
+    }
+}
+
+// [[Rcpp::export]]
+void sd_set_log_debug(bool enabled) {
+    r_sd_log_debug = enabled;
 }
 
 // [[Rcpp::export]]
@@ -276,6 +392,7 @@ SEXP sd_create_context(Rcpp::List params) {
     std::string diffusion_model, high_noise_diffusion_model;
     std::string vae, taesd, control_net, photo_maker;
     std::string tensor_type_rules;
+    std::string backend_spec_str;  // stable storage for p.backend (built below)
 
     auto set_str = [&](const char* name, std::string& storage, const char*& target) {
         if (params.containsElementNamed(name) && !Rf_isNull(params[name])) {
@@ -322,6 +439,10 @@ SEXP sd_create_context(Rcpp::List params) {
         p.lora_apply_mode = static_cast<lora_apply_mode_t>(Rcpp::as<int>(params["lora_apply_mode"]));
     if (params.containsElementNamed("offload_params_to_cpu"))
         p.offload_params_to_cpu = Rcpp::as<bool>(params["offload_params_to_cpu"]);
+    if (params.containsElementNamed("max_vram"))
+        p.max_vram = Rcpp::as<float>(params["max_vram"]);
+    if (params.containsElementNamed("stream_layers"))
+        p.stream_layers = Rcpp::as<bool>(params["stream_layers"]);
     if (params.containsElementNamed("enable_mmap"))
         p.enable_mmap = Rcpp::as<bool>(params["enable_mmap"]);
     if (params.containsElementNamed("keep_clip_on_cpu"))
@@ -330,19 +451,62 @@ SEXP sd_create_context(Rcpp::List params) {
         p.keep_control_net_on_cpu = Rcpp::as<bool>(params["keep_control_net_on_cpu"]);
     if (params.containsElementNamed("keep_vae_on_cpu"))
         p.keep_vae_on_cpu = Rcpp::as<bool>(params["keep_vae_on_cpu"]);
+    if (params.containsElementNamed("vae_conv_direct"))
+        p.vae_conv_direct = Rcpp::as<bool>(params["vae_conv_direct"]);
+    if (params.containsElementNamed("diffusion_conv_direct"))
+        p.diffusion_conv_direct = Rcpp::as<bool>(params["diffusion_conv_direct"]);
     if (params.containsElementNamed("diffusion_flash_attn"))
         p.diffusion_flash_attn = Rcpp::as<bool>(params["diffusion_flash_attn"]);
-    if (params.containsElementNamed("flow_shift"))
-        p.flow_shift = Rcpp::as<float>(params["flow_shift"]);
-    if (params.containsElementNamed("diffusion_gpu_device"))
-        p.diffusion_gpu_device = Rcpp::as<int>(params["diffusion_gpu_device"]);
-    if (params.containsElementNamed("clip_gpu_device"))
-        p.clip_gpu_device = Rcpp::as<int>(params["clip_gpu_device"]);
-    if (params.containsElementNamed("vae_gpu_device"))
-        p.vae_gpu_device = Rcpp::as<int>(params["vae_gpu_device"]);
+    // Per-module GPU selection. The core ignores p.diffusion_gpu_device etc.
+    // (those struct fields are unused); device assignment is driven by the
+    // p.backend spec string. So translate the R-side gpu indices into that
+    // string: a single "VulkanN" sets the default for all modules, while mixed
+    // indices produce a per-module spec ("diffusion=Vulkan0,te=Vulkan1,...").
+    // When every index is < 0 we leave p.backend null so the auto-selection in
+    // get_default_backend_name() (prefers a discrete GPU) stays in effect.
+    {
+        auto gpu_idx = [&](const char* name) -> int {
+            if (params.containsElementNamed(name) && !Rf_isNull(params[name]))
+                return Rcpp::as<int>(params[name]);
+            return -1;
+        };
+        int diff_gpu = gpu_idx("diffusion_gpu_device");
+        int clip_gpu = gpu_idx("clip_gpu_device");
+        int vae_gpu  = gpu_idx("vae_gpu_device");
+
+        if (diff_gpu >= 0 || clip_gpu >= 0 || vae_gpu >= 0) {
+            // If only the diffusion index is given, use it as the global default
+            // (clip/vae follow the same device unless overridden separately).
+            if (diff_gpu >= 0 && clip_gpu < 0 && vae_gpu < 0) {
+                backend_spec_str = "Vulkan" + std::to_string(diff_gpu);
+            } else {
+                std::vector<std::string> parts;
+                if (diff_gpu >= 0)
+                    parts.push_back("diffusion=Vulkan" + std::to_string(diff_gpu));
+                if (clip_gpu >= 0)
+                    parts.push_back("te=Vulkan" + std::to_string(clip_gpu));
+                if (vae_gpu >= 0)
+                    parts.push_back("vae=Vulkan" + std::to_string(vae_gpu));
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i) backend_spec_str += ",";
+                    backend_spec_str += parts[i];
+                }
+            }
+            p.backend = backend_spec_str.c_str();
+        }
+    }
+
+    // sd2R "second path": generate via the meta backend (on/off flag).
+    // Default off => normal single-backend path. If meta is unavailable in ggmlR,
+    // C++ falls back to the normal path (see get_or_build_diffusion_meta_backend).
+    bool meta_on = params.containsElementNamed("meta_backend") &&
+                   !Rf_isNull(params["meta_backend"]) &&
+                   Rcpp::as<bool>(params["meta_backend"]);
+    sd2r::meta::set_meta_backend(meta_on);
 
     sd_ctx_t* ctx = new_sd_ctx(&p);
     if (!ctx) {
+        sd2r::meta::set_meta_backend(false);
         Rcpp::stop("Failed to create stable diffusion context");
     }
 
@@ -352,11 +516,21 @@ SEXP sd_create_context(Rcpp::List params) {
 }
 
 // [[Rcpp::export]]
-void sd_destroy_context(SEXP ctx_sexp) {
-    SdCtxXPtr xptr(ctx_sexp);
-    if (xptr.get()) {
-        free_sd_ctx(xptr.get());
-        xptr.release();
+void sd_destroy_context_impl(SEXP ctx_sexp) {
+    // Free the context explicitly and clear the external pointer IN the SEXP so
+    // the XPtr finalizer (sd_ctx_invoke_free -> free_sd_ctx) cannot run a second
+    // time during GC. XPtr::release() only nulls the temporary wrapper, not the
+    // underlying SEXP, which left the finalizer armed and caused a double free
+    // (segfault) when the same ctx was later garbage-collected — e.g. on the
+    // second "Load Model" in the Shiny app. R_ClearExternalPtr zeroes the
+    // address in the SEXP itself, so the finalizer sees NULL and is a no-op.
+    if (TYPEOF(ctx_sexp) != EXTPTRSXP) {
+        return;
+    }
+    sd_ctx_t* ctx = reinterpret_cast<sd_ctx_t*>(R_ExternalPtrAddr(ctx_sexp));
+    if (ctx) {
+        free_sd_ctx(ctx);
+        R_ClearExternalPtr(ctx_sexp);
     }
 }
 
@@ -372,6 +546,7 @@ struct AsyncCtxState {
     std::string model_path, clip_l, clip_g, clip_vision, t5xxl;
     std::string llm, llm_vision, diffusion_model, high_noise_diffusion_model;
     std::string vae, taesd, control_net, photo_maker, tensor_type_rules;
+    std::string backend_spec;  // stable storage for p.backend (per-module GPU)
 
     std::atomic<bool> running{false};
     std::atomic<bool> done{false};
@@ -457,6 +632,10 @@ bool sd_create_context_async(Rcpp::List params) {
         p.lora_apply_mode = static_cast<lora_apply_mode_t>(Rcpp::as<int>(params["lora_apply_mode"]));
     if (params.containsElementNamed("offload_params_to_cpu"))
         p.offload_params_to_cpu = Rcpp::as<bool>(params["offload_params_to_cpu"]);
+    if (params.containsElementNamed("max_vram"))
+        p.max_vram = Rcpp::as<float>(params["max_vram"]);
+    if (params.containsElementNamed("stream_layers"))
+        p.stream_layers = Rcpp::as<bool>(params["stream_layers"]);
     if (params.containsElementNamed("enable_mmap"))
         p.enable_mmap = Rcpp::as<bool>(params["enable_mmap"]);
     if (params.containsElementNamed("keep_clip_on_cpu"))
@@ -465,16 +644,52 @@ bool sd_create_context_async(Rcpp::List params) {
         p.keep_control_net_on_cpu = Rcpp::as<bool>(params["keep_control_net_on_cpu"]);
     if (params.containsElementNamed("keep_vae_on_cpu"))
         p.keep_vae_on_cpu = Rcpp::as<bool>(params["keep_vae_on_cpu"]);
+    if (params.containsElementNamed("vae_conv_direct"))
+        p.vae_conv_direct = Rcpp::as<bool>(params["vae_conv_direct"]);
+    if (params.containsElementNamed("diffusion_conv_direct"))
+        p.diffusion_conv_direct = Rcpp::as<bool>(params["diffusion_conv_direct"]);
     if (params.containsElementNamed("diffusion_flash_attn"))
         p.diffusion_flash_attn = Rcpp::as<bool>(params["diffusion_flash_attn"]);
-    if (params.containsElementNamed("flow_shift"))
-        p.flow_shift = Rcpp::as<float>(params["flow_shift"]);
-    if (params.containsElementNamed("diffusion_gpu_device"))
-        p.diffusion_gpu_device = Rcpp::as<int>(params["diffusion_gpu_device"]);
-    if (params.containsElementNamed("clip_gpu_device"))
-        p.clip_gpu_device = Rcpp::as<int>(params["clip_gpu_device"]);
-    if (params.containsElementNamed("vae_gpu_device"))
-        p.vae_gpu_device = Rcpp::as<int>(params["vae_gpu_device"]);
+    // Per-module GPU selection -> p.backend spec string (the core ignores the
+    // p.*_gpu_device fields; see sd_create_context for the rationale). All
+    // indices < 0 => leave p.backend null so discrete-GPU auto-selection runs.
+    {
+        auto gpu_idx = [&](const char* name) -> int {
+            if (params.containsElementNamed(name) && !Rf_isNull(params[name]))
+                return Rcpp::as<int>(params[name]);
+            return -1;
+        };
+        int diff_gpu = gpu_idx("diffusion_gpu_device");
+        int clip_gpu = gpu_idx("clip_gpu_device");
+        int vae_gpu  = gpu_idx("vae_gpu_device");
+        std::string& spec = g_async_ctx.backend_spec;
+        spec.clear();
+        if (diff_gpu >= 0 || clip_gpu >= 0 || vae_gpu >= 0) {
+            if (diff_gpu >= 0 && clip_gpu < 0 && vae_gpu < 0) {
+                spec = "Vulkan" + std::to_string(diff_gpu);
+            } else {
+                std::vector<std::string> parts;
+                if (diff_gpu >= 0)
+                    parts.push_back("diffusion=Vulkan" + std::to_string(diff_gpu));
+                if (clip_gpu >= 0)
+                    parts.push_back("te=Vulkan" + std::to_string(clip_gpu));
+                if (vae_gpu >= 0)
+                    parts.push_back("vae=Vulkan" + std::to_string(vae_gpu));
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i) spec += ",";
+                    spec += parts[i];
+                }
+            }
+            p.backend = spec.c_str();
+        }
+    }
+
+    // sd2R "second path": generate via the meta backend (on/off flag).
+    // The global flag is read in the worker thread at new_sd_ctx → set it BEFORE launch.
+    bool meta_on = params.containsElementNamed("meta_backend") &&
+                   !Rf_isNull(params["meta_backend"]) &&
+                   Rcpp::as<bool>(params["meta_backend"]);
+    sd2r::meta::set_meta_backend(meta_on);
 
     // Launch
     if (g_async_ctx.worker.joinable()) g_async_ctx.worker.join();
@@ -537,6 +752,245 @@ static sd_image_t r_to_sd_image(Rcpp::List img_list) {
     return img;
 }
 
+// ===========================================================================
+// Low-level pipeline steps (TODO 9.2) — R bridge.
+// sd_tensor <-> R list(type, ne, data); f32 payload carried as R numeric
+// (float<->double conversion at the boundary). sd_cond <-> list of 3 tensors.
+// ===========================================================================
+
+// sd_tensor -> R list. Empty tensor (data == NULL) becomes R NULL.
+static SEXP sd_tensor_to_r(const sd_tensor& t) {
+    if (t.data == nullptr) {
+        return R_NilValue;
+    }
+    size_t n_elem = t.nbytes / sizeof(float);  // Variant B steps emit f32
+    Rcpp::NumericVector data(n_elem);
+    const float* src = reinterpret_cast<const float*>(t.data);
+    for (size_t i = 0; i < n_elem; i++) {
+        data[i] = static_cast<double>(src[i]);
+    }
+    return Rcpp::List::create(
+        Rcpp::Named("type") = (int)t.type,
+        Rcpp::Named("ne")   = Rcpp::IntegerVector::create((int)t.ne[0], (int)t.ne[1],
+                                                          (int)t.ne[2], (int)t.ne[3]),
+        Rcpp::Named("data") = data
+    );
+}
+
+// R list -> sd_tensor with a freshly malloc'd f32 buffer (caller frees via
+// sd_tensor_free). R NULL -> empty tensor.
+static sd_tensor r_to_sd_tensor(SEXP obj) {
+    sd_tensor t;
+    t.type = SD_TYPE_F32;
+    t.ne[0] = t.ne[1] = t.ne[2] = t.ne[3] = 0;
+    t.data = nullptr;
+    t.nbytes = 0;
+    if (Rf_isNull(obj)) {
+        return t;
+    }
+    Rcpp::List l(obj);
+    Rcpp::IntegerVector ne = l["ne"];
+    Rcpp::NumericVector data = l["data"];
+    t.type = (enum sd_type_t)Rcpp::as<int>(l["type"]);
+    for (int i = 0; i < 4; i++) t.ne[i] = ne[i];
+    size_t n_elem = data.size();
+    t.nbytes = n_elem * sizeof(float);
+    t.data = malloc(t.nbytes);
+    if (t.data != nullptr) {
+        float* dst = reinterpret_cast<float*>(t.data);
+        for (size_t i = 0; i < n_elem; i++) dst[i] = static_cast<float>(data[i]);
+    } else {
+        t.nbytes = 0;
+    }
+    return t;
+}
+
+static SEXP sd_cond_to_r(const sd_cond& c) {
+    return Rcpp::List::create(
+        Rcpp::Named("crossattn") = sd_tensor_to_r(c.crossattn),
+        Rcpp::Named("vector")    = sd_tensor_to_r(c.vector),
+        Rcpp::Named("concat")    = sd_tensor_to_r(c.concat)
+    );
+}
+
+// Returns a sd_cond whose tensors own malloc'd buffers; free with sd_cond_free.
+static sd_cond r_to_sd_cond(Rcpp::List l) {
+    sd_cond c;
+    c.crossattn = r_to_sd_tensor(l.containsElementNamed("crossattn") ? l["crossattn"] : R_NilValue);
+    c.vector    = r_to_sd_tensor(l.containsElementNamed("vector")    ? l["vector"]    : R_NilValue);
+    c.concat    = r_to_sd_tensor(l.containsElementNamed("concat")    ? l["concat"]    : R_NilValue);
+    return c;
+}
+
+// [[Rcpp::export]]
+int sd_ctx_version_cpp(SEXP ctx_sexp) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) return -1;
+    return sd_ctx_get_version(xptr.get());
+}
+
+// [[Rcpp::export]]
+bool sd_ctx_supports_ref_cpp(SEXP ctx_sexp) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) return false;
+    return sd_ctx_supports_ref_images(xptr.get());
+}
+
+// [[Rcpp::export]]
+SEXP sd_encode_text_cpp(SEXP ctx_sexp, std::string prompt, int clip_skip,
+                        int width, int height) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_cond c = sd_encode_text(xptr.get(), prompt.c_str(), clip_skip, width, height);
+    SEXP out = sd_cond_to_r(c);
+    sd_cond_free(&c);
+    return out;
+}
+
+// [[Rcpp::export]]
+SEXP sd_encode_image_cpp(SEXP ctx_sexp, Rcpp::List image) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_image_t img = r_to_sd_image(image);
+    sd_tensor lat = sd_encode_image(xptr.get(), img);
+    SEXP out = sd_tensor_to_r(lat);
+    sd_tensor_free(&lat);
+    return out;
+}
+
+// [[Rcpp::export]]
+Rcpp::List sd_decode_latent_cpp(SEXP ctx_sexp, SEXP latent) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_tensor lat = r_to_sd_tensor(latent);
+    sd_image_t img = sd_decode_latent(xptr.get(), lat);
+    sd_tensor_free(&lat);
+    Rcpp::List out = sd_image_to_r(img);
+    if (img.data) free(img.data);
+    return out;
+}
+
+// [[Rcpp::export]]
+SEXP sd_sample_cpp(SEXP ctx_sexp, SEXP init_latent, SEXP noise,
+                   Rcpp::List cond, Rcpp::List uncond,
+                   int sample_method, int scheduler, int sample_steps,
+                   double cfg_scale, double eta, double strength,
+                   Rcpp::Nullable<Rcpp::NumericVector> custom_sigmas) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+
+    sd_tensor init_t = r_to_sd_tensor(init_latent);
+    sd_tensor noise_t = r_to_sd_tensor(noise);
+    sd_cond c  = r_to_sd_cond(cond);
+    sd_cond uc = r_to_sd_cond(uncond);
+
+    sd_sample_params_t sp;
+    sd_sample_params_init(&sp);
+    sp.sample_method     = (enum sample_method_t)sample_method;
+    sp.scheduler         = (enum scheduler_t)scheduler;
+    sp.sample_steps      = sample_steps;
+    sp.eta               = (float)eta;
+    sp.guidance.txt_cfg  = (float)cfg_scale;
+    std::vector<float> sig;
+    if (custom_sigmas.isNotNull()) {
+        Rcpp::NumericVector cs(custom_sigmas);
+        sig.assign(cs.begin(), cs.end());
+        sp.custom_sigmas       = sig.data();
+        sp.custom_sigmas_count = (int)sig.size();
+    }
+
+    sd_tensor x0 = sd_sample_loop(xptr.get(), init_t, noise_t, c, uc, &sp, (float)strength);
+    SEXP out = sd_tensor_to_r(x0);
+
+    sd_tensor_free(&init_t);
+    sd_tensor_free(&noise_t);
+    sd_cond_free(&c);
+    sd_cond_free(&uc);
+    sd_tensor_free(&x0);
+    return out;
+}
+
+// --- step-wise sampling (Stage 2) bridge -----------------------------------
+
+// [[Rcpp::export]]
+Rcpp::NumericVector sd_sampler_sigmas_cpp(SEXP ctx_sexp, int scheduler,
+                                          int sample_method, int sample_steps,
+                                          int width, int height) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    int len = 0;
+    float* sig = sd_sampler_sigmas(xptr.get(), (enum scheduler_t)scheduler,
+                                   (enum sample_method_t)sample_method,
+                                   sample_steps, width, height, &len);
+    if (sig == nullptr) {
+        Rcpp::stop("sd_sampler_sigmas() failed");
+    }
+    Rcpp::NumericVector out(len);
+    for (int i = 0; i < len; i++) out[i] = static_cast<double>(sig[i]);
+    sd_floats_free(sig);
+    return out;
+}
+
+// [[Rcpp::export]]
+void sd_sampler_begin_cpp(SEXP ctx_sexp) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_sampler_begin(xptr.get());
+}
+
+// [[Rcpp::export]]
+void sd_sampler_end_cpp(SEXP ctx_sexp) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_sampler_end(xptr.get());
+}
+
+// [[Rcpp::export]]
+SEXP sd_noise_scale_cpp(SEXP ctx_sexp, SEXP init_latent, SEXP noise,
+                        double sigma0) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_tensor init_t  = r_to_sd_tensor(init_latent);
+    sd_tensor noise_t = r_to_sd_tensor(noise);
+    sd_tensor x = sd_noise_scale(xptr.get(), init_t, noise_t, (float)sigma0);
+    SEXP out = sd_tensor_to_r(x);
+    sd_tensor_free(&init_t);
+    sd_tensor_free(&noise_t);
+    sd_tensor_free(&x);
+    return out;
+}
+
+// [[Rcpp::export]]
+SEXP sd_inverse_noise_scale_cpp(SEXP ctx_sexp, SEXP x_in, double sigma_last) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_tensor x_t = r_to_sd_tensor(x_in);
+    sd_tensor r = sd_inverse_noise_scale(xptr.get(), x_t, (float)sigma_last);
+    SEXP out = sd_tensor_to_r(r);
+    sd_tensor_free(&x_t);
+    sd_tensor_free(&r);
+    return out;
+}
+
+// [[Rcpp::export]]
+SEXP sd_denoise_step_cpp(SEXP ctx_sexp, SEXP x_in, double sigma,
+                         Rcpp::List cond, Rcpp::List uncond,
+                         double cfg_scale, int step, int total_steps) {
+    SdCtxXPtr xptr(ctx_sexp);
+    if (!xptr.get()) Rcpp::stop("Invalid sd_ctx (NULL pointer)");
+    sd_tensor x_t = r_to_sd_tensor(x_in);
+    sd_cond c  = r_to_sd_cond(cond);
+    sd_cond uc = r_to_sd_cond(uncond);
+    sd_tensor den = sd_denoise_step(xptr.get(), x_t, (float)sigma, c, uc,
+                                    (float)cfg_scale, step, total_steps);
+    SEXP out = sd_tensor_to_r(den);
+    sd_tensor_free(&x_t);
+    sd_cond_free(&c);
+    sd_cond_free(&uc);
+    sd_tensor_free(&den);
+    return out;
+}
+
 // [[Rcpp::export]]
 Rcpp::List sd_generate_image(SEXP ctx_sexp, Rcpp::List params) {
     SdCtxXPtr xptr(ctx_sexp);
@@ -585,6 +1039,8 @@ Rcpp::List sd_generate_image(SEXP ctx_sexp, Rcpp::List params) {
         p.sample_params.guidance.txt_cfg = Rcpp::as<float>(params["cfg_scale"]);
     if (params.containsElementNamed("eta"))
         p.sample_params.eta = Rcpp::as<float>(params["eta"]);
+    if (params.containsElementNamed("flow_shift"))
+        p.sample_params.flow_shift = Rcpp::as<float>(params["flow_shift"]);
 
     // VAE tiling
     if (params.containsElementNamed("vae_tiling") && Rcpp::as<bool>(params["vae_tiling"])) {
@@ -623,16 +1079,43 @@ Rcpp::List sd_generate_image(SEXP ctx_sexp, Rcpp::List params) {
     }
 
     // Init image (for img2img)
-    // Note: mask_image is left empty (sd_image_t{}) — stable-diffusion.cpp
-    // creates an all-white mask at the correct aligned size if none is provided.
     if (params.containsElementNamed("init_image") && !Rf_isNull(params["init_image"])) {
         p.init_image = r_to_sd_image(Rcpp::as<Rcpp::List>(params["init_image"]));
+    }
+
+    // Mask image (for inpaint). 1-channel grayscale: white (255) = generate,
+    // black (0) = keep original. If absent, stable-diffusion.cpp creates an
+    // all-white mask at the correct aligned size (plain img2img).
+    if (params.containsElementNamed("mask_image") && !Rf_isNull(params["mask_image"])) {
+        p.mask_image = r_to_sd_image(Rcpp::as<Rcpp::List>(params["mask_image"]));
     }
 
     // Control image
     if (params.containsElementNamed("control_image") && !Rf_isNull(params["control_image"])) {
         p.control_image = r_to_sd_image(Rcpp::as<Rcpp::List>(params["control_image"]));
     }
+
+    // Reference images (multi-reference, TODO 9.7). ref_images is a list of
+    // sd_image lists. r_to_sd_image points at R-owned RawVector data, so the
+    // source R lists (held in `ref_list`) and the sd_image_t array
+    // (`ref_vec`) must outlive the generate_image() call below — both are
+    // function-local and stay in scope until return.
+    std::vector<sd_image_t> ref_vec;
+    Rcpp::List ref_list;  // keeps RawVector data alive
+    if (params.containsElementNamed("ref_images") && !Rf_isNull(params["ref_images"])) {
+        ref_list = Rcpp::as<Rcpp::List>(params["ref_images"]);
+        for (R_xlen_t i = 0; i < ref_list.size(); i++) {
+            ref_vec.push_back(r_to_sd_image(Rcpp::as<Rcpp::List>(ref_list[i])));
+        }
+        if (!ref_vec.empty()) {
+            p.ref_images       = ref_vec.data();
+            p.ref_images_count = (int)ref_vec.size();
+        }
+    }
+    if (params.containsElementNamed("auto_resize_ref_image"))
+        p.auto_resize_ref_image = Rcpp::as<bool>(params["auto_resize_ref_image"]);
+    if (params.containsElementNamed("increase_ref_index"))
+        p.increase_ref_index = Rcpp::as<bool>(params["increase_ref_index"]);
 
     // Profile: mark text_encode start and generate_total start
     if (r_sd_profiling) {
@@ -700,7 +1183,8 @@ SEXP sd_create_upscaler(std::string esrgan_path, int n_threads = 0,
                          bool offload_params_to_cpu = false,
                          bool direct = false, int tile_size = 0) {
     upscaler_ctx_t* ctx = new_upscaler_ctx(
-        esrgan_path.c_str(), offload_params_to_cpu, direct, n_threads, tile_size
+        esrgan_path.c_str(), offload_params_to_cpu, direct, n_threads, tile_size,
+        nullptr, nullptr  // backend / params_backend: use defaults
     );
     if (!ctx) {
         Rcpp::stop("Failed to create upscaler context");
@@ -755,6 +1239,7 @@ struct AsyncGenState {
     std::string prompt_str;
     std::string neg_prompt_str;
     std::vector<uint8_t> init_image_data;
+    std::vector<uint8_t> mask_image_data;
     std::vector<uint8_t> control_image_data;
     int batch_count = 1;
 
@@ -876,6 +1361,7 @@ bool sd_generate_async(SEXP ctx_sexp, Rcpp::List params) {
     g_async.running.store(false);
     g_async.error_msg.clear();
     g_async.init_image_data.clear();
+    g_async.mask_image_data.clear();
     g_async.control_image_data.clear();
     g_async.prompt_str.clear();
     g_async.neg_prompt_str.clear();
@@ -933,6 +1419,8 @@ bool sd_generate_async(SEXP ctx_sexp, Rcpp::List params) {
         p.sample_params.guidance.txt_cfg = Rcpp::as<float>(params["cfg_scale"]);
     if (params.containsElementNamed("eta"))
         p.sample_params.eta = Rcpp::as<float>(params["eta"]);
+    if (params.containsElementNamed("flow_shift"))
+        p.sample_params.flow_shift = Rcpp::as<float>(params["flow_shift"]);
 
     // VAE tiling
     if (params.containsElementNamed("vae_tiling") && Rcpp::as<bool>(params["vae_tiling"])) {
@@ -975,6 +1463,17 @@ bool sd_generate_async(SEXP ctx_sexp, Rcpp::List params) {
         Rcpp::RawVector data = Rcpp::as<Rcpp::RawVector>(img_list["data"]);
         g_async.init_image_data.assign(data.begin(), data.end());
         p.init_image.data = g_async.init_image_data.data();
+    }
+
+    // Mask image (for inpaint) — deep copy. 1-channel grayscale; white = generate.
+    if (params.containsElementNamed("mask_image") && !Rf_isNull(params["mask_image"])) {
+        Rcpp::List img_list = Rcpp::as<Rcpp::List>(params["mask_image"]);
+        p.mask_image.width = Rcpp::as<uint32_t>(img_list["width"]);
+        p.mask_image.height = Rcpp::as<uint32_t>(img_list["height"]);
+        p.mask_image.channel = Rcpp::as<uint32_t>(img_list["channel"]);
+        Rcpp::RawVector data = Rcpp::as<Rcpp::RawVector>(img_list["data"]);
+        g_async.mask_image_data.assign(data.begin(), data.end());
+        p.mask_image.data = g_async.mask_image_data.data();
     }
 
     // Control image — deep copy

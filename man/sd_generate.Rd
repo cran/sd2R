@@ -20,12 +20,18 @@ sd_generate(
   scheduler = SCHEDULER$DISCRETE,
   clip_skip = -1L,
   eta = 0,
+  flow_shift = NULL,
   hr_strength = 0.4,
   vae_mode = "auto",
   vae_tile_size = 64L,
   vae_tile_overlap = 0.25,
   cache_mode = c("off", "easy", "ucache"),
-  cache_config = NULL
+  cache_config = NULL,
+  params = NULL,
+  preview = FALSE,
+  preview_path = NULL,
+  preview_mode = PREVIEW$PROJ,
+  preview_interval = 1L
 )
 }
 \arguments{
@@ -61,6 +67,10 @@ txt2img.}
 
 \item{eta}{Eta parameter for DDIM-like samplers}
 
+\item{flow_shift}{Flow shift for flow-matching models (Flux, SD3). \code{NULL}
+(default) lets the model pick an architecture-specific value; set a numeric
+value to override. Ignored by non-flow models.}
+
 \item{hr_strength}{Denoising strength for highres fix refinement pass
 (default 0.4). Only used when auto-routing selects highres fix.}
 
@@ -78,6 +88,23 @@ reserve). Default \code{"auto"}.}
 
 \item{cache_config}{Optional fine-tuned cache config from
 \code{\link{sd_cache_params}}.}
+
+\item{params}{Optional baseline list from \code{\link{sd_default_params}}.
+Supplies defaults for any generation argument not passed explicitly;
+explicitly named arguments to \code{sd_generate()} always take precedence.
+\code{NULL} (default) keeps the built-in defaults.}
+
+\item{preview}{If \code{TRUE}, write intermediate preview frames during
+generation to \code{preview_path}; poll with \code{\link{sd_read_preview}}.
+Default \code{FALSE} (zero cost). See \code{\link{sd_preview_start}}.}
+
+\item{preview_path}{File path for the preview PPM. Defaults to a tempfile
+when \code{preview = TRUE}.}
+
+\item{preview_mode}{Preview decode mode (see \code{PREVIEW}); default
+\code{"proj"}.}
+
+\item{preview_interval}{Emit a preview every N steps (default 1).}
 }
 \value{
 List of SD images (or single image for highres fix path).

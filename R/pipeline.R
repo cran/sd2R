@@ -10,6 +10,10 @@
 #' @param clip_l_path Optional path to CLIP-L model
 #' @param clip_g_path Optional path to CLIP-G model
 #' @param t5xxl_path Optional path to T5-XXL model
+#' @param llm_path Optional path to an LLM text encoder (Qwen3 / Mistral-Small).
+#'   Required for models that use an LLM conditioner, e.g. FLUX.2 Klein (Qwen3),
+#'   FLUX.2 (Mistral-Small), Z-Image and Qwen-Image. Loaded into the
+#'   \code{text_encoders.llm} slot.
 #' @param diffusion_model_path Optional path to separate diffusion model
 #' @param control_net_path Optional path to ControlNet model
 #' @param n_threads Number of CPU threads (0 = auto-detect)
@@ -21,17 +25,38 @@
 #'   not reuse the context. Default is FALSE.
 #' @param keep_clip_on_cpu Keep CLIP model on CPU even when using GPU
 #' @param keep_vae_on_cpu Keep VAE on CPU even when using GPU
+#' @param offload_params_to_cpu Keep model weights in CPU RAM and stream them to
+#'   the GPU on demand during compute (default FALSE). Lowers VRAM usage at the
+#'   cost of CPU<->GPU transfers each step. Use when the model does not fit in
+#'   GPU memory.
+#' @param max_vram GiB budget for graph-cut segmented parameter offload
+#'   (default 0 = disabled). A positive value caps GPU memory used by the compute
+#'   graph; \code{-1} means "auto" (free VRAM minus ~1 GiB). Required for
+#'   \code{stream_layers} to take effect.
+#' @param stream_layers Enable residency + prefetch streaming of layers on top of
+#'   \code{max_vram} (default FALSE). Has no effect unless \code{max_vram} is set
+#'   (a non-zero budget); automatically disabled otherwise.
+#' @param enable_mmap Memory-map model weights from disk instead of reading them
+#'   into a malloc'd buffer (default FALSE). Lowers RAM footprint for large
+#'   models (e.g. Flux); pages are loaded on demand by the OS and shared across
+#'   processes. Ignored for zip-archived weights. May slow the first generation
+#'   slightly as pages fault in.
+#' @param vae_conv_direct Use direct Conv2d implementation in VAE (default TRUE).
+#'   Faster on GPU; skips im2col and uses direct convolution kernels.
+#' @param diffusion_conv_direct Use direct Conv2d in diffusion model (default FALSE).
 #' @param diffusion_flash_attn Enable flash attention for diffusion model
 #'   (default TRUE). Set to FALSE if you experience issues with specific
 #'   GPU drivers or backends.
 #' @param rng_type RNG type (see \code{RNG_TYPE})
 #' @param prediction Prediction type override (see \code{PREDICTION}), NULL = auto
 #' @param lora_apply_mode LoRA application mode (see \code{LORA_APPLY_MODE})
-#' @param flow_shift Flow shift value for Flux models
 #' @param model_type Model architecture hint: \code{"sd1"}, \code{"sd2"},
-#'   \code{"sdxl"}, \code{"flux"}, or \code{"sd3"}. Used by
+#'   \code{"sdxl"}, \code{"flux"}, \code{"flux2"}, \code{"sd3"}, or
+#'   \code{"auto"}. Used by
 #'   \code{\link{sd_generate}} to determine native resolution and tile sizes.
-#'   Default \code{"sd1"}.
+#'   With \code{"auto"}, the type is detected from a sibling \code{config.json}
+#'   then the filename (GGUF-metadata detection is a future hook); detection
+#'   errors with a hint if it cannot decide. Default \code{"sd1"}.
 #' @param vram_gb Override available VRAM in GB. When set, disables auto-detection
 #'   and uses this value for strategy routing. Default \code{NULL} (auto-detect
 #'   from Vulkan device).
@@ -57,6 +82,24 @@
 #' @param vae_gpu Vulkan GPU device index for VAE encoder/decoder.
 #'   Default \code{-1} (same device as diffusion).
 #'   Overrides \code{device_layout}.
+#' @param meta_backend Logical flag to run the diffusion model through the ggml
+#'   meta backend ("second path", multi-GPU tensor split across all available
+#'   GPUs). Requires meta-backend support compiled in at install time (ggmlR
+#'   >= 0.7.8 exporting \code{ggml_backend_meta_device}); if the build lacks it,
+#'   a warning is emitted and the normal single-backend path is used. Default
+#'   \code{FALSE} keeps existing behaviour unchanged. Distinct from
+#'   \code{diffusion_gpu}/\code{vae_gpu} (per-component placement) and
+#'   \code{sd_generate_multi_gpu()} (per-prompt batch parallelism).
+#' @param tensor_type_rules Optional per-component weight type override, as a
+#'   comma-separated string of \code{pattern=type} rules. Each pattern is a
+#'   regex matched against tensor names; the first match wins. Use this to
+#'   load specific model components at a different precision than \code{wtype}.
+#'   Examples:
+#'   \itemize{
+#'     \item \code{"first_stage_model=f16"} — load VAE at F16
+#'     \item \code{"first_stage_model=f16,model.diffusion_model=q8_0"} — VAE F16, UNet Q8_0
+#'   }
+#'   Type names match ggml type names (\code{"f16"}, \code{"f32"}, \code{"q8_0"}, etc.).
 #' @param verbose If \code{TRUE}, print model loading progress and sampling
 #'   steps. Default \code{FALSE}.
 #' @return An external pointer to the SD context (class "sd_ctx") with
@@ -75,25 +118,33 @@ sd_ctx <- function(model_path = NULL,
                    clip_l_path = NULL,
                    clip_g_path = NULL,
                    t5xxl_path = NULL,
+                   llm_path = NULL,
                    diffusion_model_path = NULL,
                    control_net_path = NULL,
                    n_threads = 0L,
                    wtype = SD_TYPE$COUNT,
+                   tensor_type_rules = NULL,
                    vae_decode_only = TRUE,
                    free_params_immediately = FALSE,
                    keep_clip_on_cpu = FALSE,
                    keep_vae_on_cpu = FALSE,
+                   offload_params_to_cpu = FALSE,
+                   max_vram = 0,
+                   stream_layers = FALSE,
+                   enable_mmap = FALSE,
+                   vae_conv_direct = TRUE,
+                   diffusion_conv_direct = FALSE,
                    diffusion_flash_attn = TRUE,
                    rng_type = RNG_TYPE$CUDA,
                    prediction = NULL,
                    lora_apply_mode = LORA_APPLY_MODE$AUTO,
-                   flow_shift = 0.0,
                    model_type = "sd1",
                    vram_gb = NULL,
                    device_layout = "mono",
                    diffusion_gpu = -1L,
                    clip_gpu = -1L,
                    vae_gpu = -1L,
+                   meta_backend = FALSE,
                    verbose = FALSE) {
 
   sd_set_verbose(verbose)
@@ -104,7 +155,14 @@ sd_ctx <- function(model_path = NULL,
   if (is.null(model_path) && is.null(diffusion_model_path)) {
     stop("Either model_path or diffusion_model_path must be provided", call. = FALSE)
   }
-  model_type <- match.arg(model_type, c("sd1", "sd2", "sdxl", "flux", "sd3"))
+  model_type <- match.arg(model_type,
+                          c("sd1", "sd2", "sdxl", "flux", "flux2", "sd3",
+                            "auto"))
+  if (identical(model_type, "auto")) {
+    detect_path <- if (!is.null(model_path)) model_path else diffusion_model_path
+    model_type <- .resolve_model_type("auto", detect_path)
+    if (verbose) message("Detected model_type: ", model_type)
+  }
 
   params <- list(
     model_path = if (!is.null(model_path)) normalizePath(model_path) else "",
@@ -114,19 +172,25 @@ sd_ctx <- function(model_path = NULL,
     free_params_immediately = free_params_immediately,
     keep_clip_on_cpu = keep_clip_on_cpu,
     keep_vae_on_cpu = keep_vae_on_cpu,
+    offload_params_to_cpu = offload_params_to_cpu,
+    max_vram = as.numeric(max_vram),
+    stream_layers = stream_layers,
+    enable_mmap = enable_mmap,
+    vae_conv_direct = vae_conv_direct,
+    diffusion_conv_direct = diffusion_conv_direct,
     diffusion_flash_attn = diffusion_flash_attn,
     rng_type = as.integer(rng_type),
-    lora_apply_mode = as.integer(lora_apply_mode),
-    flow_shift = as.numeric(flow_shift)
+    lora_apply_mode = as.integer(lora_apply_mode)
   )
 
-  # Optional string params
+  # Optional string params (paths — normalized)
   str_params <- list(
     vae_path = vae_path,
     taesd_path = taesd_path,
     clip_l_path = clip_l_path,
     clip_g_path = clip_g_path,
     t5xxl_path = t5xxl_path,
+    llm_path = llm_path,
     diffusion_model_path = diffusion_model_path,
     control_net_path = control_net_path
   )
@@ -134,6 +198,11 @@ sd_ctx <- function(model_path = NULL,
     if (!is.null(str_params[[nm]])) {
       params[[nm]] <- normalizePath(str_params[[nm]], mustWork = TRUE)
     }
+  }
+
+  # tensor_type_rules: passed as-is (not a path)
+  if (!is.null(tensor_type_rules)) {
+    params$tensor_type_rules <- tensor_type_rules
   }
 
   if (!is.null(prediction)) {
@@ -149,6 +218,21 @@ sd_ctx <- function(model_path = NULL,
   if (layout$clip_on_cpu)     params$keep_clip_on_cpu     <- TRUE
   if (layout$vae_on_cpu)      params$keep_vae_on_cpu      <- TRUE
 
+  # "Second path": run diffusion through the ggml meta backend (on/off flag).
+  # Default FALSE => normal single-backend path (full backward compatibility).
+  # If meta is unavailable in the linked ggmlR, C++ falls back to the normal path.
+  if (isTRUE(meta_backend)) {
+    if (isTRUE(sd_meta_backend_available())) {
+      params$meta_backend <- TRUE
+      if (verbose) message("Meta backend ON (multi-GPU; falls back to single if unavailable)")
+    } else {
+      warning("meta_backend = TRUE but this sd2R build was compiled without ",
+              "meta backend support (ggmlR lacks ggml_backend_meta_device; ",
+              "need ggmlR >= 0.7.8). Using the normal single-backend path.",
+              call. = FALSE)
+    }
+  }
+
   ctx <- sd_create_context(params)
   attr(ctx, "model_type") <- model_type
   attr(ctx, "vae_decode_only") <- vae_decode_only
@@ -163,6 +247,37 @@ sd_ctx <- function(model_path = NULL,
   }, error = function(e) NULL)
 
   ctx
+}
+
+#' Release a stable diffusion context and free its VRAM
+#'
+#' Immediately destroys an \code{sd_ctx} object created by \code{\link{sd_ctx}},
+#' freeing the GPU memory held by its model weights and compute buffers. Use this
+#' before loading a different model so the two models do not pile up in VRAM.
+#'
+#' The context's external pointer also has a finalizer that frees it during R's
+#' garbage collection, but that is non-deterministic and may not run promptly —
+#' on a memory-constrained GPU, loading a second model before the first is
+#' collected can exhaust VRAM and make the next Vulkan device init fail. Calling
+#' \code{sd_destroy_context()} makes the release deterministic.
+#'
+#' After this call the \code{ctx} object is dead; do not pass it to
+#' \code{\link{sd_generate}} or other functions. Calling it twice on the same
+#' object, or on an already-finalized one, is a safe no-op.
+#'
+#' @param ctx An \code{sd_ctx} object from \code{\link{sd_ctx}}.
+#' @return \code{NULL}, invisibly.
+#' @seealso \code{\link{sd_ctx}}
+#' @export
+#' @examples
+#' \dontrun{
+#' ctx <- sd_ctx("flux1.safetensors", model_type = "flux")
+#' img <- sd_generate(ctx, "a cat")
+#' sd_destroy_context(ctx)              # free VRAM before the next model
+#' ctx <- sd_ctx("flux2.safetensors", model_type = "flux2")
+#' }
+sd_destroy_context <- function(ctx) {
+  invisible(.Call(`_sd2R_sd_destroy_context_impl`, ctx))
 }
 
 #' Generate images (unified entry point)
@@ -194,6 +309,9 @@ sd_ctx <- function(model_path = NULL,
 #' @param scheduler Scheduler type (see \code{SCHEDULER})
 #' @param clip_skip Number of CLIP layers to skip (-1 = auto)
 #' @param eta Eta parameter for DDIM-like samplers
+#' @param flow_shift Flow shift for flow-matching models (Flux, SD3). \code{NULL}
+#'   (default) lets the model pick an architecture-specific value; set a numeric
+#'   value to override. Ignored by non-flow models.
 #' @param hr_strength Denoising strength for highres fix refinement pass
 #'   (default 0.4). Only used when auto-routing selects highres fix.
 #' @param vae_mode VAE processing mode: \code{"normal"}, \code{"tiled"}, or
@@ -206,6 +324,18 @@ sd_ctx <- function(model_path = NULL,
 #'   (EasyCache), or \code{"ucache"} (UCache).
 #' @param cache_config Optional fine-tuned cache config from
 #'   \code{\link{sd_cache_params}}.
+#' @param params Optional baseline list from \code{\link{sd_default_params}}.
+#'   Supplies defaults for any generation argument not passed explicitly;
+#'   explicitly named arguments to \code{sd_generate()} always take precedence.
+#'   \code{NULL} (default) keeps the built-in defaults.
+#' @param preview If \code{TRUE}, write intermediate preview frames during
+#'   generation to \code{preview_path}; poll with \code{\link{sd_read_preview}}.
+#'   Default \code{FALSE} (zero cost). See \code{\link{sd_preview_start}}.
+#' @param preview_path File path for the preview PPM. Defaults to a tempfile
+#'   when \code{preview = TRUE}.
+#' @param preview_mode Preview decode mode (see \code{PREVIEW}); default
+#'   \code{"proj"}.
+#' @param preview_interval Emit a preview every N steps (default 1).
 #' @return List of SD images (or single image for highres fix path).
 #' @export
 #' @examples
@@ -235,12 +365,51 @@ sd_generate <- function(ctx,
                         scheduler = SCHEDULER$DISCRETE,
                         clip_skip = -1L,
                         eta = 0.0,
+                        flow_shift = NULL,
                         hr_strength = 0.4,
                         vae_mode = "auto",
                         vae_tile_size = 64L,
                         vae_tile_overlap = 0.25,
                         cache_mode = c("off", "easy", "ucache"),
-                        cache_config = NULL) {
+                        cache_config = NULL,
+                        params = NULL,
+                        preview = FALSE,
+                        preview_path = NULL,
+                        preview_mode = PREVIEW$PROJ,
+                        preview_interval = 1L) {
+  # Merge a params baseline (sd_default_params()) under the explicit args.
+  # An argument counts as "explicit" only when the caller named it; for those,
+  # the passed value wins. Everything else is taken from `params`, falling back
+  # to the built-in defaults. This keeps every existing call site unchanged.
+  if (!is.null(params)) {
+    called   <- names(match.call())[-(1:2)]  # drop fn name + ctx (prompt may stay)
+    defs     <- sd_default_params()
+    pv <- function(nm, val) {
+      if (nm %in% called) return(val)
+      if (nm %in% names(params)) return(params[[nm]])
+      defs[[nm]]
+    }
+    negative_prompt  <- pv("negative_prompt",  negative_prompt)
+    width            <- pv("width",            width)
+    height           <- pv("height",           height)
+    strength         <- pv("strength",         strength)
+    sample_method    <- pv("sample_method",    sample_method)
+    sample_steps     <- pv("sample_steps",     sample_steps)
+    cfg_scale        <- pv("cfg_scale",        cfg_scale)
+    seed             <- pv("seed",             seed)
+    batch_count      <- pv("batch_count",      batch_count)
+    scheduler        <- pv("scheduler",        scheduler)
+    clip_skip        <- pv("clip_skip",        clip_skip)
+    eta              <- pv("eta",              eta)
+    flow_shift       <- pv("flow_shift",       flow_shift)
+    hr_strength      <- pv("hr_strength",      hr_strength)
+    vae_mode         <- pv("vae_mode",         vae_mode)
+    vae_tile_size    <- pv("vae_tile_size",    vae_tile_size)
+    vae_tile_overlap <- pv("vae_tile_overlap", vae_tile_overlap)
+    cache_mode       <- pv("cache_mode",       cache_mode)
+    cache_config     <- pv("cache_config",     cache_config)
+  }
+
   # Resolve string names to integer enum values
   if (is.character(sample_method)) {
     sm <- SAMPLE_METHOD[[sample_method]]
@@ -253,6 +422,19 @@ sd_generate <- function(ctx,
     scheduler <- sc
   }
 
+  # Live preview: zero cost unless preview = TRUE. Installs the file-based
+  # preview callback for the duration of this call; poll preview_path with
+  # sd_read_preview() from another process/handler. The path is stored on the
+  # returned object's attribute so callers know where to look.
+  if (isTRUE(preview)) {
+    if (is.null(preview_path)) {
+      preview_path <- tempfile("sd_preview_", fileext = ".ppm")
+    }
+    sd_preview_start(preview_path, mode = preview_mode,
+                     interval = preview_interval)
+    on.exit(sd_preview_stop(), add = TRUE)
+  }
+
   # img2img: default to init_image dimensions when width/height not specified
   if (!is.null(init_image)) {
     if (missing(width))  width  <- init_image$width
@@ -262,8 +444,8 @@ sd_generate <- function(ctx,
   height <- as.integer(height)
   model_type <- attr(ctx, "model_type") %||% "sd1"
 
-  # Flux uses guidance-distilled models; cfg_scale should default to 1.0
-  if (model_type == "flux" && cfg_scale == 7.0) {
+  # Flux / Flux.2 use guidance-distilled models; cfg_scale should default to 1.0
+  if (model_type %in% c("flux", "flux2") && cfg_scale == 7.0) {
     cfg_scale <- 1.0
   }
   is_img2img <- !is.null(init_image)
@@ -285,6 +467,7 @@ sd_generate <- function(ctx,
                        batch_count = batch_count,
                        scheduler = scheduler, clip_skip = clip_skip,
                        strength = strength, eta = eta,
+                       flow_shift = flow_shift,
                        vae_mode = vae_mode,
                        vae_tile_size = vae_tile_size,
                        vae_tile_overlap = vae_tile_overlap,
@@ -301,6 +484,7 @@ sd_generate <- function(ctx,
                  batch_count = batch_count,
                  scheduler = scheduler, clip_skip = clip_skip,
                  strength = strength, eta = eta,
+                 flow_shift = flow_shift,
                  vae_mode = vae_mode,
                  vae_tile_size = vae_tile_size,
                  vae_tile_overlap = vae_tile_overlap,
@@ -316,7 +500,8 @@ sd_generate <- function(ctx,
                             sample_steps = sample_steps,
                             cfg_scale = cfg_scale, seed = seed,
                             scheduler = scheduler, clip_skip = clip_skip,
-                            eta = eta, hr_strength = hr_strength,
+                            eta = eta, flow_shift = flow_shift,
+                            hr_strength = hr_strength,
                             vae_mode = vae_mode,
                             vae_tile_size = vae_tile_size,
                             vae_tile_overlap = vae_tile_overlap,
@@ -332,7 +517,8 @@ sd_generate <- function(ctx,
                        cfg_scale = cfg_scale, seed = seed,
                        batch_count = batch_count,
                        scheduler = scheduler, clip_skip = clip_skip,
-                       eta = eta, vae_mode = vae_mode,
+                       eta = eta, flow_shift = flow_shift,
+                       vae_mode = vae_mode,
                        vae_tile_size = vae_tile_size,
                        vae_tile_overlap = vae_tile_overlap,
                        cache_mode = cache_mode,
@@ -346,7 +532,8 @@ sd_generate <- function(ctx,
                  cfg_scale = cfg_scale, seed = seed,
                  batch_count = batch_count,
                  scheduler = scheduler, clip_skip = clip_skip,
-                 eta = eta, vae_mode = vae_mode,
+                 eta = eta, flow_shift = flow_shift,
+                 vae_mode = vae_mode,
                  vae_tile_size = vae_tile_size,
                  vae_tile_overlap = vae_tile_overlap,
                  cache_mode = cache_mode,
@@ -434,6 +621,147 @@ sd_generate <- function(ctx,
   params
 }
 
+#' Build an executable step plan for sd_generate (async orchestration)
+#'
+#' Mirrors the routing logic of \code{\link{sd_generate}} (cfg auto-1.0 for
+#' guidance-distilled Flux/Flux.2, strategy selection, VAE tiling resolution)
+#' but instead of running the pipeline, returns a list of \emph{steps}. Each
+#' step is one of:
+#' \itemize{
+#'   \item \code{type = "gen"}  — a single \code{sd_generate_async()} call.
+#'     Carries a ready-to-use \code{params} list, \code{width}/\code{height},
+#'     a \code{label}, and \code{uses_init} (whether it consumes the previous
+#'     step's image as \code{init_image}).
+#'   \item \code{type = "upscale"} — a synchronous R-side resize/ESRGAN step
+#'     run between two gen steps. Carries \code{width}/\code{height},
+#'     \code{upscaler}, \code{upscale_factor}.
+#' }
+#' The final step (the image returned to the caller) has \code{final = TRUE}.
+#'
+#' This lets the Shiny GUI drive the multi-step highres-fix pipeline through the
+#' single-shot async engine: run a gen step, poll it, feed its result into the
+#' next step, all without blocking the R session.
+#'
+#' @inheritParams sd_generate
+#' @return List of step descriptors (see above).
+#' @keywords internal
+.sd_generate_plan <- function(ctx, prompt,
+                              negative_prompt = "",
+                              width = 512L, height = 512L,
+                              init_image = NULL,
+                              strength = 0.75,
+                              sample_method = SAMPLE_METHOD$EULER,
+                              sample_steps = 20L,
+                              cfg_scale = 7.0,
+                              seed = 42L,
+                              batch_count = 1L,
+                              scheduler = SCHEDULER$DISCRETE,
+                              clip_skip = -1L,
+                              eta = 0.0,
+                              flow_shift = NULL,
+                              hr_strength = 0.4,
+                              hr_steps = NULL,
+                              upscaler = NULL,
+                              upscale_factor = 4L,
+                              vae_mode = "auto",
+                              vae_auto_threshold = 1048576L,
+                              vae_tile_size = 64L,
+                              vae_tile_overlap = 0.25,
+                              cache_mode = c("off", "easy", "ucache"),
+                              cache_config = NULL) {
+  if (is.character(sample_method)) sample_method <- SAMPLE_METHOD[[sample_method]]
+  if (is.character(scheduler))     scheduler     <- SCHEDULER[[scheduler]]
+  width  <- as.integer(width)
+  height <- as.integer(height)
+
+  model_type <- attr(ctx, "model_type") %||% "sd1"
+  # Flux / Flux.2 are guidance-distilled: cfg_scale must be ~1.0, not 7.0.
+  if (model_type %in% c("flux", "flux2") && cfg_scale == 7.0) cfg_scale <- 1.0
+
+  is_img2img      <- !is.null(init_image)
+  vae_decode_only <- attr(ctx, "vae_decode_only") %||% TRUE
+  strategy <- .select_strategy(width, height, ctx, model_type, is_img2img,
+                               vae_decode_only)
+
+  # Helper: assemble a single-shot params list for sd_generate_async, replicating
+  # the bodies of sd_txt2img / sd_img2img / sd_txt2img_tiled.
+  mk_gen <- function(w, h, steps, strength_v, tiled_sampling = FALSE,
+                     sample_tile_size = NULL, sample_tile_overlap = 0.25) {
+    vae_tiling_resolved <- .resolve_vae_tiling(
+      vae_mode = vae_mode, vae_tiling = NULL, width = w, height = h,
+      vae_auto_threshold = vae_auto_threshold, ctx = ctx, batch = batch_count)
+    p <- list(
+      prompt = prompt, negative_prompt = negative_prompt,
+      width = as.integer(w), height = as.integer(h),
+      sample_method = as.integer(sample_method),
+      sample_steps = as.integer(steps),
+      cfg_scale = as.numeric(cfg_scale), seed = as.integer(seed),
+      batch_count = as.integer(batch_count), scheduler = as.integer(scheduler),
+      clip_skip = as.integer(clip_skip), strength = as.numeric(strength_v),
+      eta = as.numeric(eta), control_strength = 0.9,
+      vae_tiling = vae_tiling_resolved,
+      vae_tile_size = as.integer(vae_tile_size),
+      vae_tile_overlap = as.numeric(vae_tile_overlap))
+    if (tiled_sampling) {
+      if (is.null(sample_tile_size))
+        sample_tile_size <- .native_latent_tile_size(model_type)
+      p$tiled_sampling <- TRUE
+      p$sample_tile_size <- as.integer(sample_tile_size)
+      p$sample_tile_overlap <- as.numeric(sample_tile_overlap)
+    }
+    if (!is.null(flow_shift)) p$flow_shift <- as.numeric(flow_shift)
+    .apply_cache_params(p, cache_mode, cache_config)
+  }
+
+  gen_step <- function(w, h, steps, strength_v, tiled_sampling = FALSE,
+                       uses_init = FALSE, label = "Generating", final = FALSE) {
+    list(type = "gen", label = label, width = as.integer(w),
+         height = as.integer(h), uses_init = uses_init, final = final,
+         params = mk_gen(w, h, steps, strength_v, tiled_sampling = tiled_sampling))
+  }
+
+  # --- img2img (single gen step; tiled vs direct only changes sample tiling) ---
+  if (is_img2img) {
+    return(list(gen_step(width, height, sample_steps, strength,
+                         tiled_sampling = (strategy == "tiled"),
+                         uses_init = TRUE, label = "img2img", final = TRUE)))
+  }
+
+  # --- txt2img direct / tiled: a single gen step ---
+  if (strategy != "highres_fix") {
+    return(list(gen_step(width, height, sample_steps, 0.0,
+                         tiled_sampling = (strategy == "tiled"),
+                         label = "Generating", final = TRUE)))
+  }
+
+  # --- highres_fix: base gen -> upscale (R-side) -> img2img refine ---
+  if (is.null(hr_steps)) hr_steps <- sample_steps
+  native_px <- .native_tile_size(model_type)
+  aspect <- width / height
+  if (aspect >= 1) {
+    base_w <- native_px
+    base_h <- as.integer(round(native_px / aspect / 8) * 8)
+  } else {
+    base_h <- native_px
+    base_w <- as.integer(round(native_px * aspect / 8) * 8)
+  }
+  base_w <- max(base_w, 64L); base_h <- max(base_h, 64L)
+
+  # DiT denoisers (Flux/Flux.2/SD3) can't use tiled sampling for the refine pass.
+  refine_tiled <- !(model_type %in% c("flux", "flux2", "sd3"))
+
+  list(
+    gen_step(base_w, base_h, sample_steps, 0.0,
+             label = "Highres: base", final = FALSE),
+    list(type = "upscale", label = "Highres: upscale",
+         width = width, height = height,
+         upscaler = upscaler, upscale_factor = as.integer(upscale_factor)),
+    gen_step(width, height, hr_steps, hr_strength,
+             tiled_sampling = refine_tiled, uses_init = TRUE,
+             label = "Highres: refine", final = TRUE)
+  )
+}
+
 #' Generate images from text prompt
 #'
 #' @param ctx SD context created by \code{\link{sd_ctx}}
@@ -449,6 +777,9 @@ sd_generate <- function(ctx,
 #' @param scheduler Scheduler type (see \code{SCHEDULER})
 #' @param clip_skip Number of CLIP layers to skip (-1 = auto)
 #' @param eta Eta parameter for DDIM-like samplers
+#' @param flow_shift Flow shift for flow-matching models (Flux, SD3). \code{NULL}
+#'   (default) lets the model pick an architecture-specific value; set a numeric
+#'   value to override. Ignored by non-flow models.
 #' @param control_image Optional control image for ControlNet (sd_image format)
 #' @param control_strength ControlNet strength (default 0.9)
 #' @param vae_mode VAE processing mode: \code{"normal"} (no tiling),
@@ -492,6 +823,7 @@ sd_txt2img <- function(ctx,
                        scheduler = SCHEDULER$DISCRETE,
                        clip_skip = -1L,
                        eta = 0.0,
+                       flow_shift = NULL,
                        control_image = NULL,
                        control_strength = 0.9,
                        vae_mode = "auto",
@@ -550,6 +882,9 @@ sd_txt2img <- function(ctx,
   if (!is.null(vae_tile_rel_y)) {
     params$vae_tile_rel_y <- as.numeric(vae_tile_rel_y)
   }
+  if (!is.null(flow_shift)) {
+    params$flow_shift <- as.numeric(flow_shift)
+  }
   if (!is.null(control_image)) {
     params$control_image <- control_image
   }
@@ -564,12 +899,18 @@ sd_txt2img <- function(ctx,
 #' @param init_image Init image in sd_image format. Use \code{\link{sd_load_image}}
 #'   to load from file.
 #' @param strength Denoising strength (0.0 = no change, 1.0 = full denoise, default 0.75)
+#' @param mask Optional inpainting mask. A PNG file path, a numeric matrix
+#'   \code{[H, W]} (values in 0..1 or 0..255), or a 1-channel SD image list.
+#'   White (255) = regenerate that region, black (0) = keep the original. Must
+#'   match the init image dimensions. When \code{NULL} (default) the whole image
+#'   is denoised (plain img2img).
 #' @return List of SD images
 #' @export
 sd_img2img <- function(ctx,
                        prompt,
                        init_image,
                        negative_prompt = "",
+                       mask = NULL,
                        width = NULL,
                        height = NULL,
                        sample_method = SAMPLE_METHOD$EULER,
@@ -581,6 +922,7 @@ sd_img2img <- function(ctx,
                        clip_skip = -1L,
                        strength = 0.75,
                        eta = 0.0,
+                       flow_shift = NULL,
                        vae_mode = "auto",
                        vae_auto_threshold = 1048576L,
                        vae_tile_size = 64L,
@@ -612,6 +954,18 @@ sd_img2img <- function(ctx,
   if (is.null(width)) width <- init_image$width
   if (is.null(height)) height <- init_image$height
 
+  mask_image <- NULL
+  if (!is.null(mask)) {
+    mask_image <- .sd_to_mask_image(mask)
+    if (mask_image$width != init_image$width ||
+        mask_image$height != init_image$height) {
+      stop(sprintf(
+        "mask size (%dx%d) must match init_image size (%dx%d).",
+        mask_image$width, mask_image$height,
+        init_image$width, init_image$height), call. = FALSE)
+    }
+  }
+
   vae_tiling_resolved <- .resolve_vae_tiling(
     vae_mode = vae_mode,
     vae_tiling = vae_tiling,
@@ -637,6 +991,7 @@ sd_img2img <- function(ctx,
     clip_skip = as.integer(clip_skip),
     strength = as.numeric(strength),
     eta = as.numeric(eta),
+    mask_image = mask_image,
     vae_tiling = vae_tiling_resolved,
     vae_tile_size = as.integer(vae_tile_size),
     vae_tile_overlap = as.numeric(vae_tile_overlap)
@@ -646,6 +1001,9 @@ sd_img2img <- function(ctx,
   }
   if (!is.null(vae_tile_rel_y)) {
     params$vae_tile_rel_y <- as.numeric(vae_tile_rel_y)
+  }
+  if (!is.null(flow_shift)) {
+    params$flow_shift <- as.numeric(flow_shift)
   }
   params <- .apply_cache_params(params, cache_mode, cache_config)
 
@@ -693,6 +1051,7 @@ sd_txt2img_tiled <- function(ctx,
                               scheduler = SCHEDULER$DISCRETE,
                               clip_skip = -1L,
                               eta = 0.0,
+                              flow_shift = NULL,
                               vae_mode = "auto",
                               vae_auto_threshold = 1048576L,
                               vae_tile_size = 64L,
@@ -747,6 +1106,9 @@ sd_txt2img_tiled <- function(ctx,
   if (!is.null(vae_tile_rel_y)) {
     params$vae_tile_rel_y <- as.numeric(vae_tile_rel_y)
   }
+  if (!is.null(flow_shift)) {
+    params$flow_shift <- as.numeric(flow_shift)
+  }
   params <- .apply_cache_params(params, cache_mode, cache_config)
 
   sd_generate_image(ctx, params)
@@ -780,6 +1142,7 @@ sd_img2img_tiled <- function(ctx,
                               clip_skip = -1L,
                               strength = 0.5,
                               eta = 0.0,
+                              flow_shift = NULL,
                               vae_mode = "auto",
                               vae_auto_threshold = 1048576L,
                               vae_tile_size = 64L,
@@ -834,6 +1197,9 @@ sd_img2img_tiled <- function(ctx,
     sample_tile_size = sample_tile_size,
     sample_tile_overlap = as.numeric(sample_tile_overlap)
   )
+  if (!is.null(flow_shift)) {
+    params$flow_shift <- as.numeric(flow_shift)
+  }
   params <- .apply_cache_params(params, cache_mode, cache_config)
 
   sd_generate_image(ctx, params)
@@ -869,6 +1235,7 @@ sd_highres_fix <- function(ctx,
                             scheduler = SCHEDULER$DISCRETE,
                             clip_skip = -1L,
                             eta = 0.0,
+                            flow_shift = NULL,
                             hr_strength = 0.4,
                             hr_steps = NULL,
                             sample_tile_size = NULL,
@@ -911,6 +1278,7 @@ sd_highres_fix <- function(ctx,
                            scheduler = scheduler,
                            clip_skip = clip_skip,
                            eta = eta,
+                           flow_shift = flow_shift,
                            cache_mode = cache_mode,
                            cache_config = cache_config)
   base_img <- base_imgs[[1]]
@@ -928,7 +1296,37 @@ sd_highres_fix <- function(ctx,
     upscaled <- .resize_sd_image(base_img, width, height)
   }
 
-  # Step 3: tiled img2img refinement
+  # Step 3: img2img refinement.
+  # Tiled sampling (MultiDiffusion) only works for convolutional UNets. DiT
+  # denoisers (Flux, Flux.2, SD3) patchify the latent and do not preserve the
+  # tile's spatial layout, so tiling the sampler produces garbage/black output.
+  # For those, refine with direct img2img (VAE tiling still applies).
+  if (model_type %in% c("flux", "flux2", "sd3")) {
+    message(sprintf("[highres_fix] Step 3: img2img (DiT, no tiled sampling) (strength=%.2f, steps=%d)",
+                    hr_strength, hr_steps))
+    result <- sd_img2img(ctx, prompt,
+                         init_image = upscaled,
+                         negative_prompt = negative_prompt,
+                         width = width,
+                         height = height,
+                         sample_method = sample_method,
+                         sample_steps = hr_steps,
+                         cfg_scale = cfg_scale,
+                         seed = seed,
+                         scheduler = scheduler,
+                         clip_skip = clip_skip,
+                         strength = hr_strength,
+                         eta = eta,
+                         flow_shift = flow_shift,
+                         vae_mode = vae_mode,
+                         vae_auto_threshold = vae_auto_threshold,
+                         vae_tile_size = vae_tile_size,
+                         vae_tile_overlap = vae_tile_overlap,
+                         cache_mode = cache_mode,
+                         cache_config = cache_config)
+    return(result[[1]])
+  }
+
   message(sprintf("[highres_fix] Step 3: tiled img2img (strength=%.2f, steps=%d)",
                   hr_strength, hr_steps))
   result <- sd_img2img_tiled(ctx, prompt,
@@ -946,6 +1344,7 @@ sd_highres_fix <- function(ctx,
                               clip_skip = clip_skip,
                               strength = hr_strength,
                               eta = eta,
+                              flow_shift = flow_shift,
                               vae_mode = vae_mode,
                               vae_auto_threshold = vae_auto_threshold,
                               vae_tile_size = vae_tile_size,
@@ -956,16 +1355,17 @@ sd_highres_fix <- function(ctx,
 }
 
 #' Get native latent tile size for a model type
-#' @param model_type One of "sd1", "sd2", "sdxl", "flux", "sd3"
+#' @param model_type One of "sd1", "sd2", "sdxl", "flux", "flux2", "sd3"
 #' @return Integer tile size in latent pixels
 #' @keywords internal
 .native_latent_tile_size <- function(model_type) {
   switch(model_type,
     sd1  = 64L,   # 64 * 8 = 512px
     sd2  = 64L,   # 64 * 8 = 512px
-    sdxl = 128L,  # 128 * 8 = 1024px
-    flux = 128L,
-    sd3  = 128L,
+    sdxl  = 128L,  # 128 * 8 = 1024px
+    flux  = 128L,
+    flux2 = 128L,
+    sd3   = 128L,
     64L
   )
 }
@@ -1188,16 +1588,17 @@ sd_txt2img_highres <- function(ctx,
 }
 
 #' Get native tile size for a model type
-#' @param model_type One of "sd1", "sd2", "sdxl", "flux", "sd3"
+#' @param model_type One of "sd1", "sd2", "sdxl", "flux", "flux2", "sd3"
 #' @return Integer tile size in pixels
 #' @keywords internal
 .native_tile_size <- function(model_type) {
   switch(model_type,
     sd1  = 512L,
     sd2  = 512L,
-    sdxl = 1024L,
-    flux = 1024L,
-    sd3  = 1024L,
+    sdxl  = 1024L,
+    flux  = 1024L,
+    flux2 = 1024L,
+    sd3   = 1024L,
     768L
   )
 }
@@ -1366,8 +1767,16 @@ sd_convert <- function(input_path, output_path, output_type = SD_TYPE$F16,
 
 #' Estimate peak VAE VRAM usage in bytes
 #'
-#' Rough upper bound based on the largest intermediate feature map
-#' (conv layer with ~512 channels, f32). SDXL/Flux use wider channels.
+#' Analytic upper bound on the peak compute-buffer size of the VAE decoder.
+#' The peak occurs in the ResNet block that runs at full pixel resolution
+#' (W x H) with the decoder's base channel width. The per-pixel cost is
+#' derived from architecture (base channels x dtype bytes); the only
+#' empirical constant is \code{live_tensors} — how many such full-res
+#' tensors ggml's graph allocator keeps alive simultaneously. That value
+#' is calibrated against an observed Flux failure: a 2048x1024 decode
+#' requested 19238223904 bytes, i.e. 19238223904 / (2048*1024) ~= 9175
+#' B/px, and 9175 / (128 ch * 4 B) ~= 17.9 live full-res tensors. We round
+#' up to 18 for a safe over-estimate (tiling should engage rather than OOM).
 #'
 #' @param width Image width in pixels
 #' @param height Image height in pixels
@@ -1376,11 +1785,16 @@ sd_convert <- function(input_path, output_path, output_type = SD_TYPE$F16,
 #' @return Estimated peak VRAM in bytes
 #' @keywords internal
 .estimate_vae_vram <- function(width, height, model_type = "sd1", batch = 1L) {
-  peak_factor <- switch(model_type,
-    sdxl = , flux = 4096,  # 512 channels * 4 bytes * 2 (wider)
-    2048                    # 512 channels * 4 bytes
-  )
-  as.numeric(width) * as.numeric(height) * peak_factor * as.numeric(batch)
+  # Decoder base channel width at the full-resolution level. SD/SDXL/Flux
+  # VAEs all use 128 channels at this stage.
+  base_channels <- 128
+  dtype_bytes   <- 4    # f32 compute buffer
+  # Empirically calibrated: count of simultaneously-live full-res tensors
+  # in ggml's gallocr reservation for the VAE decode graph (see @details).
+  live_tensors  <- 18
+
+  per_pixel <- base_channels * dtype_bytes * live_tensors
+  as.numeric(width) * as.numeric(height) * per_pixel * as.numeric(batch)
 }
 
 #' Resolve VAE tiling mode to boolean
@@ -1414,6 +1828,10 @@ sd_convert <- function(input_path, output_path, output_type = SD_TYPE$F16,
     return(vae_mode == "tiled")
   }
 
+  # Optional diagnostics: set SD2R_DEBUG_VAE=1 to trace the auto decision.
+  # Helps localize why a large decode was (not) tiled (see highres_fix OOM).
+  .dbg <- nzchar(Sys.getenv("SD2R_DEBUG_VAE"))
+
   # --- auto mode: try VRAM-aware decision first ---
   if (!is.null(ctx)) {
     device <- attr(ctx, "vram_device") %||% 0L
@@ -1425,12 +1843,27 @@ sd_convert <- function(input_path, output_path, output_type = SD_TYPE$F16,
     if (!is.null(free_vram) && is.numeric(free_vram) && free_vram > 0) {
       required <- .estimate_vae_vram(width, height, model_type, batch) +
         system_reserve
-      return(required > free_vram)
+      decision <- required > free_vram
+      if (.dbg) {
+        message(sprintf(
+          "[vae_tiling] auto/VRAM: %dx%d %s dev=%d free=%.2fGB required=%.2fGB -> tiled=%s",
+          as.integer(width), as.integer(height), model_type, device,
+          free_vram / 1e9, required / 1e9, decision))
+      }
+      return(decision)
     }
   }
 
   # --- fallback: static pixel-area threshold ---
-  as.integer(width) * as.integer(height) >= as.numeric(vae_auto_threshold)
+  decision <- as.integer(width) * as.integer(height) >= as.numeric(vae_auto_threshold)
+  if (.dbg) {
+    message(sprintf(
+      "[vae_tiling] auto/pixel-area (no VRAM query): %dx%d area=%.0f threshold=%.0f -> tiled=%s",
+      as.integer(width), as.integer(height),
+      as.numeric(width) * as.numeric(height),
+      as.numeric(vae_auto_threshold), decision))
+  }
+  decision
 }
 
 #' Parallel generation across multiple GPUs
@@ -1456,6 +1889,7 @@ sd_convert <- function(input_path, output_path, output_type = SD_TYPE$F16,
 #' @param vae_path Path to VAE model
 #' @param clip_l_path Path to CLIP-L model
 #' @param t5xxl_path Path to T5-XXL model
+#' @param llm_path Path to an LLM text encoder (Qwen3 / Mistral), e.g. FLUX.2
 #' @param ... Additional arguments passed to \code{\link{sd_generate}}
 #' @return List of SD images, one per prompt, in original order.
 #' @note Release any existing SD context (\code{rm(ctx); gc()}) before calling
@@ -1496,6 +1930,7 @@ sd_generate_multi_gpu <- function(model_path = NULL,
                                   vae_path = NULL,
                                   clip_l_path = NULL,
                                   t5xxl_path = NULL,
+                                  llm_path = NULL,
                                   ...) {
   if (!requireNamespace("callr", quietly = TRUE)) {
     stop("Package 'callr' is required for multi-GPU generation. ",
@@ -1535,6 +1970,7 @@ sd_generate_multi_gpu <- function(model_path = NULL,
   if (!is.null(vae_path)) vae_path <- normalizePath(vae_path)
   if (!is.null(clip_l_path)) clip_l_path <- normalizePath(clip_l_path)
   if (!is.null(t5xxl_path)) t5xxl_path <- normalizePath(t5xxl_path)
+  if (!is.null(llm_path)) llm_path <- normalizePath(llm_path)
 
   # Capture extra args
   extra_args <- list(...)
@@ -1560,7 +1996,7 @@ sd_generate_multi_gpu <- function(model_path = NULL,
 
       job <- callr::r_bg(
         function(model_path, diffusion_model_path, vae_path, clip_l_path,
-                 t5xxl_path, prompt, negative_prompt, width, height, seed,
+                 t5xxl_path, llm_path, prompt, negative_prompt, width, height, seed,
                  model_type, vram_gb, vae_decode_only, dev, extra_args) {
           Sys.setenv(SD_VK_DEVICE = as.character(dev))
           library(sd2R)
@@ -1569,6 +2005,7 @@ sd_generate_multi_gpu <- function(model_path = NULL,
                         vae_path = vae_path,
                         clip_l_path = clip_l_path,
                         t5xxl_path = t5xxl_path,
+                        llm_path = llm_path,
                         model_type = model_type,
                         vram_gb = vram_gb,
                         vae_decode_only = vae_decode_only)
@@ -1586,6 +2023,7 @@ sd_generate_multi_gpu <- function(model_path = NULL,
           vae_path = vae_path,
           clip_l_path = clip_l_path,
           t5xxl_path = t5xxl_path,
+          llm_path = llm_path,
           prompt = prompts[idx],
           negative_prompt = negative_prompt,
           width = width, height = height, seed = seeds[idx],

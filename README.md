@@ -6,14 +6,14 @@
 
 ## Overview
 
-sd2R exposes a high-level R interface for text-to-image and image-to-image generation, while all heavy computation (tokenization, encoders, denoiser, sampler, VAE, model loading) is implemented in C++. Supports SD 1.x, SD 2.x, SDXL, and Flux model families. Targets local inference on Linux with Vulkan-enabled AMD GPUs (with automatic CPU fallback via ggml), without relying on external Python or web APIs.
+sd2R exposes a high-level R interface for text-to-image and image-to-image generation, while all heavy computation (tokenization, encoders, denoiser, sampler, VAE, model loading) is implemented in C++. Supports SD 1.x, SD 2.x, SDXL, Flux, and FLUX.2 (Klein) model families. Targets local inference on Linux with Vulkan-enabled AMD GPUs (with automatic CPU fallback via ggml), without relying on external Python or web APIs.
 
 ## Architecture
 
 Flux without Python:
 
 ```
-R  →  sd2R  →  ggmlR  →  ggml  →  Vulkan  →  GPU
+R  →  sd2R  →  ggmlR  →  Vulkan  →  GPU
 ```
 
 - **C++ core** (`src/sd/`): tokenizers, text encoders (CLIP, Mistral, Qwen, UMT5), diffusion UNet/MMDiT denoiser, samplers, VAE encoder/decoder, and model loading for `.safetensors` and `.gguf` weights.
@@ -27,9 +27,11 @@ R  →  sd2R  →  ggmlR  →  ggml  →  Vulkan  →  GPU
 - **VRAM-aware auto-routing**: queries free GPU memory at runtime and routes to direct generation (fits in VRAM), highres fix (txt2img + upscale + tiled img2img, preferred for coherent large images), or tiled sampling (MultiDiffusion fallback). VAE tiling is also VRAM-aware — enabled automatically only when free memory is insufficient for the given resolution. Set `vram_gb` in `sd_ctx()` to override auto-detection.
 - **Multi-GPU data parallelism**: `sd_generate_multi_gpu()` distributes prompts across Vulkan GPUs via `callr`, one process per GPU, with progress reporting.
 - **Multi-GPU model parallelism**: `device_layout` parameter in `sd_ctx()` distributes sub-models across multiple Vulkan GPUs within a single process. Presets: `"mono"` (all on one GPU), `"split_encoders"` (CLIP/T5 on GPU 1, diffusion + VAE on GPU 0), `"split_vae"` (CLIP/T5 + VAE on GPU 1, diffusion on GPU 0), `"encoders_cpu"` (text encoders on CPU). Manual override via `diffusion_gpu`, `clip_gpu`, `vae_gpu`.
+- **Multi-GPU tensor split**: `meta_backend = TRUE` in `sd_ctx()` shards a single diffusion model across all available GPUs via the ggml meta backend (for models too large for one GPU). Requires ggmlR >= 0.7.8; falls back to the normal single-backend path otherwise.
 - **Profiling**: built-in per-stage timing via `sd_profile_start()` / `sd_profile_stop()` / `sd_profile_summary()`. Tracks model loading, text encoding (with CLIP/T5 breakdown), sampling, and VAE decode/encode stages.
-- **Text-to-image** generation supporting Stable Diffusion 1.x, 2.x, SDXL, and Flux models with typical generations taking a few seconds on Vulkan-enabled GPUs.
+- **Text-to-image** generation supporting Stable Diffusion 1.x, 2.x, SDXL, Flux, and FLUX.2 (Klein) models with typical generations taking a few seconds on Vulkan-enabled GPUs.
 - **Image-to-image** workflows with noise strength control and reuse of the same denoising pipeline as text-to-image. Requires `vae_decode_only = FALSE` in context.
+- **Inpainting**: the `mask` argument of `sd_img2img()` regenerates only the masked region while preserving the rest. Accepts a PNG path, a numeric matrix, or an SD image (white = generate, black = keep); `sd_load_mask()` loads a mask file. Works on plain SD/SDXL/FLUX 1/2 weights — no dedicated inpaint model required.
 - **Optional upscaling** using a dedicated upscaler context managed entirely in C++ and exposed to R through external pointers.
 - **VRAM-aware Tiled VAE** for high-resolution images (2K, 4K+) with bounded VRAM usage. `vae_mode = "auto"` (default) queries free GPU memory before VAE decode and enables tiling only when estimated peak usage exceeds available VRAM (with a 50 MB safety reserve). Falls back to a pixel-area threshold (`vae_auto_threshold`) when Vulkan memory query is unavailable (CPU backend, no GPU). Supports per-axis relative tile sizing (`vae_tile_rel_x`, `vae_tile_rel_y`) for non-square aspect ratios.
 - **Tiled diffusion sampling** (MultiDiffusion): at each denoising step the latent is split into overlapping tiles, each denoised independently, and merged with Gaussian weighting. VRAM usage scales with tile size, not output resolution.
@@ -37,19 +39,36 @@ R  →  sd2R  →  ggmlR  →  ggml  →  Vulkan  →  GPU
 - **Image utilities** in R: saving generated images to PNG, converting between internal tensors and R raw vectors, and simple inspection of output tensors.
 - **System introspection** via `sd_system_info()`, reporting GGML/Vulkan capabilities as detected by ggmlR at build time.
 - **Pipeline graph API**: `sd_pipeline()` + `sd_node()` for composable, sequential multi-step workflows (txt2img → upscale → img2img → save). Pipelines are serializable to JSON via `sd_save_pipeline()` / `sd_load_pipeline()`.
-- **Shiny GUI**: `sd_app()` launches an interactive web interface with auto-detection of model architecture, non-blocking async generation (C++ `std::thread`), live progress bar with ETA, and automatic role assignment for multi-file models (Flux, SD3).
+- **Shiny GUI**: `sd_app()` launches an interactive web interface with auto-detection of model architecture, non-blocking async generation (C++ `std::thread`), live progress bar with ETA, and automatic role assignment for multi-file models (Flux, FLUX.2, SD3).
 
 ## Shiny GUI
 
 Launch an interactive web interface for image generation:
 
 ```r
-sd_app(model_dir = "/path/to/models")
+# From an R session
+sd_app()                                # random port, opens browser
+sd_app(model_dir = "/path/to/models")   # pre-scan a model folder
+sd_app(port = 3838, host = "127.0.0.1") # fixed port/host
+```
+
+From the terminal (one-liners):
+
+```bash
+# Simplest
+Rscript -e 'sd2R::sd_app()'
+
+# Fixed port + local host, open browser
+Rscript -e 'sd2R::sd_app(port = 3838, host = "127.0.0.1", launch.browser = TRUE)'
+
+# Equivalent low-level call (no sd2R helpers)
+Rscript -e "shiny::runApp(system.file('shiny/sd2R_app', package = 'sd2R'), port = 3838, host = '127.0.0.1', launch.browser = TRUE)"
 ```
 
 Features:
-- Auto-detects model architecture (Flux, SD3, SDXL, SD1/2) and assigns component roles (diffusion, VAE, CLIP, T5)
+- Auto-detects model architecture (Flux, FLUX.2, SD3, SDXL, SD1/2) and assigns component roles (diffusion, VAE, CLIP, T5)
 - Non-blocking generation with live progress bar and ETA
+- Shares `sd_generate()`'s auto-routing: guidance-distilled CFG (Flux/FLUX.2), VRAM-aware VAE tiling, and multi-step highres-fix all run through the async engine
 - Prevents incompatible model combinations
 
 ## Pipeline Example
@@ -71,6 +90,20 @@ ctx <- sd_ctx("model.safetensors")
 sd_run_pipeline(pipe, ctx, upscaler_ctx = upscaler)
 ```
 
+## Quick Start: Download a Ready-to-Use FLUX 2 Model
+
+New to sd2R? Grab a ready-made FLUX 2 model in one line — no Kaggle account, no Python, no manual file juggling. `sd_download_model()` downloads the bundle from a public [Kaggle](https://www.kaggle.com/models) dataset and unpacks it for you:
+
+```r
+# Download FLUX 2 (GGUF) into ./models/flux2
+sd_download_model(dest = "models/flux2", verbose = TRUE)
+
+# Then launch the GUI pointed at that folder
+sd_app(model_dir = "models/flux2")
+```
+
+That's it — the app auto-detects the model and you can start generating. Re-running `sd_download_model()` is safe: it skips the download if the folder is already populated.
+
 ## Implementation Details
 
 - **Rcpp bindings**: `src/sd2R_interface.cpp` defines a thin bridge between R and the C API in `stable-diffusion.h`, returning `XPtr` objects with custom finalizers for correct lifetime management of `sd_ctx_t` and `upscaler_ctx_t`.
@@ -87,31 +120,66 @@ sd_run_pipeline(pipe, ctx, upscaler_ctx = upscaler)
 
 ## Installation
 
+### Linux
+
+
 ```r
 # Install ggmlR first (if not already installed)
-remotes::install_github("Zabis13/ggmlR")
+install.packages("ggmlR", configure.args = "--with-simd")
 
 # Install sd2R
-remotes::install_github("Zabis13/sd2R")
+install.packages("sd2R")
+```
+
+Launch the GUI from a terminal:
+
+```
+Rscript -e "sd2R::sd_app()"
 ```
 
 During installation, the `configure` script automatically downloads tokenizer vocabulary files (~128 MB total) from GitHub Releases. This requires `curl` or `wget`.
 
-### Offline / Manual Installation
 
-If you don't have internet access during installation, download the vocabulary files manually and place them into `src/sd/` before building:
 
-```sh
-# Download from https://github.com/Zabis13/sd2R/releases/tag/assets
-# Files: vocab.hpp, vocab_mistral.hpp, vocab_qwen.hpp, vocab_umt5.hpp
+### Windows (step-by-step)
 
-wget https://github.com/Zabis13/sd2R/releases/download/assets/vocab.hpp -P src/sd/
-wget https://github.com/Zabis13/sd2R/releases/download/assets/vocab_mistral.hpp -P src/sd/
-wget https://github.com/Zabis13/sd2R/releases/download/assets/vocab_qwen.hpp -P src/sd/
-wget https://github.com/Zabis13/sd2R/releases/download/assets/vocab_umt5.hpp -P src/sd/
+Tested configuration:
 
-R CMD INSTALL .
+- **R** 4.6.0 ([R-4.6.0-win](https://cran.r-project.org/bin/windows/base/))
+- **Rtools45** ([rtools45-6768-6492](https://cran.r-project.org/bin/windows/Rtools/rtools45/))
+- **Vulkan SDK** 1.4.350.0 ([vulkansdk-windows-X64-1.4.350.0](https://vulkan.lunarg.com/sdk/home#windows)) — for GPU acceleration
+
+Install R, Rtools45, and the Vulkan SDK (use the default install paths).
+
+**From CRAN — from source with SIMD (recommended; required for GPU):**
+
+Requires Rtools45. Build from source if you want Vulkan **GPU acceleration**:
+the build enables Vulkan only when the Vulkan SDK is present at compile time
+(`configure.win` auto-detects `VULKAN_SDK`), so install the Vulkan SDK
+*before* running the commands below.
+
+SIMD is a *ggmlR* build option, enabled via the `GGML_USE_SIMD` environment
+variable. There is **no** `--with-simd` / `--configure-args="..."` flag —
+`configure.win` does not parse those, so set the environment variable instead.
+
+```r
+# --- ggmlR (tensor/Vulkan backend) with SIMD ---
+unlink("C:/Program Files/R/R-4.6.0/library/00LOCK-ggmlR", recursive = TRUE)
+Sys.setenv(GGML_USE_SIMD = "1")
+install.packages("ggmlR", type = "source")
+
+# --- sd2R ---
+unlink("C:/Program Files/R/R-4.6.0/library/00LOCK-sd2R", recursive = TRUE)
+Sys.setenv(MAKEFLAGS = "-j8")   # parallel compile; lower on fewer cores
+install.packages("sd2R", type = "source")
 ```
+
+Launch the GUI from a terminal:
+
+```
+"C:\Program Files\R\R-4.6.0\bin\Rscript.exe" -e "library(sd2R); sd_app()"
+```
+
 
 ## System Requirements
 
@@ -128,21 +196,26 @@ CLIP-L + T5-XXL text encoders, VAE. `sample_steps = 10`.
 
 | Test | AMD RX 9070 (16 GB) | Tesla P100 (16 GB) | 2x Tesla T4 (16 GB) |
 |---|---|---|---|
-| 1. 768x768 direct | 44.2 s | 94.0 s | 133.1 s |
-| 2. 1024x1024 tiled VAE | 163.6 s | 151.4 s | 243.6 s |
-| 3. 2048x1024 highres fix | 309.7 s | 312.5 s | 492.2 s |
-| 4. img2img 768x768 direct | 29.6 s | 51.0 s | 73.5 s |
-| 5. 1024x1024 direct | 163.0 s | 152.2 s | 243.3 s |
-| 6. Multi-GPU 4 prompts | -- | -- | 284.9 s (4 img) |
+| 1. 768x768 direct | 13.72 s | 94.0 s | 62.0 s |
+| 2. 1024x1024 tiled VAE | 24.84 s | 151.4 s | 105.6 s |
+| 3. 2048x1024 highres fix | 42.70 s | 312.5 s | 222.0 s |
+| 4. img2img 768x768 direct | 8.16 s | 51.0 s | 32.8 s |
+| 5. 1024x1024 direct | 24.90 s | 152.2 s | 112.1 s |
+| 6. Multi-GPU 4 prompts | -- | -- | 141.7 s (4 img) |
 
-### FLUX.1-dev Q4_K_S — 25 steps
+### FLUX.2 Klein 4B — 4 steps
 
-CLIP-L + T5-XXL (Q5_K_M) text encoders, VAE. `sample_steps = 25`.
+Qwen3 LLM text encoder + FLUX.2 VAE. `sample_steps = 4`.
 
-| Test | AMD RX 9070 (16 GB) | 2x Tesla T4 (16 GB) |
+RTX 3090 system: CPU Xeon E5-2666 v3, 32 GB RAM (Windows).
+
+| Test | AMD RX 9070 (16 GB) | RTX 3090 (24 GB) |
 |---|---|---|
-| 768x768 direct | 110.8 s | -- |
-| 1024x1024 direct | -- | 553.1 s |
+| 1. 768x768 direct | 13.58 s | 5.10 s |
+| 2. 1024x1024 tiled VAE | 32.51 s | 8.59 s |
+| 3. 2048x1024 highres fix | 45.01 s | 23.54 s |
+| 4. img2img 768x768 direct | 8.08 s | 4.34 s |
+| 5. 1024x1024 direct | 33.31 s | 8.74 s |
 
 ### Model size comparison
 
@@ -160,7 +233,7 @@ For a live, runnable demo see the [Kaggle notebook: Stable Diffusion in R (ggmlR
 ## See Also
 
 - [llamaR](https://github.com/Zabis13/llamaR) — LLM inference in R
-- [sd2R](https://github.com/Zabis13/sd2R) — Stable Diffusion in R
+- [ggmlR](https://github.com/Zabis13/ggmlR) — tensor/Vulkan backend for R
 - [ggml](https://github.com/ggml-org/ggml) — underlying C library
 
 ## License
