@@ -1,7 +1,7 @@
 Package: sd2R
 Type: Package
 Title: Stable Diffusion Image Generation
-Version: 0.2.1
+Version: 0.2.1.1
 Authors@R: c(
     person("Yuri", "Baramykov",
         email = "lbsbmsu@mail.ru",
@@ -83,7 +83,7 @@ Suggests: testthat (>= 3.0.0), callr, plumber, drogonR, withr
 RoxygenNote: 7.3.3
 Config/testthat/edition: 3
 NeedsCompilation: yes
-Packaged: 2026-06-19 04:45:44 UTC; yuri
+Packaged: 2026-10-10 18:23:40 UTC; yuri
 Author: Yuri Baramykov [aut, cre] (ORCID:
     <https://orcid.org/0009-0000-7627-4217>),
   Georgi Gerganov [ctb, cph] (Author of the GGML library),
@@ -106,4 +106,4 @@ Author: Yuri Baramykov [aut, cre] (ORCID:
   Google Inc. [cph] (Sentencepiece tokenizer code in t5.hpp)
 Maintainer: Yuri Baramykov <lbsbmsu@mail.ru>
 Repository: CRAN
-Date/Publication: 2026-06-19 06:40:02 UTC
+Date/Publication: 2026-10-10 18:50:02 UTC
