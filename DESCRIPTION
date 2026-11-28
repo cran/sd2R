@@ -1,7 +1,7 @@
 Package: sd2R
 Type: Package
 Title: Stable Diffusion Image Generation
-Version: 0.2.1.1
+Version: 0.2.3
 Authors@R: c(
     person("Yuri", "Baramykov",
         email = "lbsbmsu@mail.ru",
@@ -65,8 +65,12 @@ Authors@R: c(
 Description: Provides Stable Diffusion image generation using the 'ggmlR'
     library, with no 'Python' or external API dependencies. Supports
     text-to-image and image-to-image generation for SD 1.x, SD 2.x, 'SDXL',
-    Flux, and 'FLUX.2'. A single sd_generate() function handles the entire pipeline,
-    including sampling and high-resolution output. Features multi-GPU support,
+    Flux, 'FLUX.2' and 'FLUX.3'. A single sd_generate() function handles the entire pipeline,
+    including sampling and high-resolution output; composable node graphs
+    (encode, sample, decode, masks, inpainting, 'ControlNet', image
+    operations) run with result caching and can be saved to and loaded from
+    JSON. Background removal and depth estimation run on 'ggmlR' 'ONNX'
+    models. Features multi-GPU support,
     a 'Shiny' GUI, and runs on CPU or 'Vulkan' GPU across Linux, macOS, and
     Windows.
 SystemRequirements: GNU make, curl or wget (for downloading vocabulary
@@ -76,14 +80,14 @@ URL: https://github.com/Zabis13/sd2R
 BugReports: https://github.com/Zabis13/sd2R/issues
 Depends: R (>= 4.1.0)
 Encoding: UTF-8
-Imports: Rcpp (>= 1.0.0), ggmlR (>= 0.5.0), shiny, base64enc, jsonlite,
+Imports: Rcpp (>= 1.0.0), ggmlR (>= 0.8.8), shiny, base64enc, jsonlite,
         later, png
 LinkingTo: Rcpp, ggmlR
 Suggests: testthat (>= 3.0.0), callr, plumber, drogonR, withr
 RoxygenNote: 7.3.3
 Config/testthat/edition: 3
 NeedsCompilation: yes
-Packaged: 2026-10-10 18:23:40 UTC; yuri
+Packaged: 2026-11-28 06:37:17 UTC; yuri
 Author: Yuri Baramykov [aut, cre] (ORCID:
     <https://orcid.org/0009-0000-7627-4217>),
   Georgi Gerganov [ctb, cph] (Author of the GGML library),
@@ -106,4 +110,4 @@ Author: Yuri Baramykov [aut, cre] (ORCID:
   Google Inc. [cph] (Sentencepiece tokenizer code in t5.hpp)
 Maintainer: Yuri Baramykov <lbsbmsu@mail.ru>
 Repository: CRAN
-Date/Publication: 2026-10-10 18:50:02 UTC
+Date/Publication: 2026-11-28 11:30:19 UTC

@@ -73,58 +73,6 @@ sd_create_context_result <- function() {
     .Call(`_sd2R_sd_create_context_result`)
 }
 
-sd_ctx_version_cpp <- function(ctx_sexp) {
-    .Call(`_sd2R_sd_ctx_version_cpp`, ctx_sexp)
-}
-
-sd_ctx_supports_ref_cpp <- function(ctx_sexp) {
-    .Call(`_sd2R_sd_ctx_supports_ref_cpp`, ctx_sexp)
-}
-
-sd_encode_text_cpp <- function(ctx_sexp, prompt, clip_skip, width, height) {
-    .Call(`_sd2R_sd_encode_text_cpp`, ctx_sexp, prompt, clip_skip, width, height)
-}
-
-sd_encode_image_cpp <- function(ctx_sexp, image) {
-    .Call(`_sd2R_sd_encode_image_cpp`, ctx_sexp, image)
-}
-
-sd_decode_latent_cpp <- function(ctx_sexp, latent) {
-    .Call(`_sd2R_sd_decode_latent_cpp`, ctx_sexp, latent)
-}
-
-sd_sample_cpp <- function(ctx_sexp, init_latent, noise, cond, uncond, sample_method, scheduler, sample_steps, cfg_scale, eta, strength, custom_sigmas) {
-    .Call(`_sd2R_sd_sample_cpp`, ctx_sexp, init_latent, noise, cond, uncond, sample_method, scheduler, sample_steps, cfg_scale, eta, strength, custom_sigmas)
-}
-
-sd_sampler_sigmas_cpp <- function(ctx_sexp, scheduler, sample_method, sample_steps, width, height) {
-    .Call(`_sd2R_sd_sampler_sigmas_cpp`, ctx_sexp, scheduler, sample_method, sample_steps, width, height)
-}
-
-sd_sampler_begin_cpp <- function(ctx_sexp) {
-    invisible(.Call(`_sd2R_sd_sampler_begin_cpp`, ctx_sexp))
-}
-
-sd_sampler_end_cpp <- function(ctx_sexp) {
-    invisible(.Call(`_sd2R_sd_sampler_end_cpp`, ctx_sexp))
-}
-
-sd_noise_scale_cpp <- function(ctx_sexp, init_latent, noise, sigma0) {
-    .Call(`_sd2R_sd_noise_scale_cpp`, ctx_sexp, init_latent, noise, sigma0)
-}
-
-sd_inverse_noise_scale_cpp <- function(ctx_sexp, x_in, sigma_last) {
-    .Call(`_sd2R_sd_inverse_noise_scale_cpp`, ctx_sexp, x_in, sigma_last)
-}
-
-sd_denoise_step_cpp <- function(ctx_sexp, x_in, sigma, cond, uncond, cfg_scale, step, total_steps) {
-    .Call(`_sd2R_sd_denoise_step_cpp`, ctx_sexp, x_in, sigma, cond, uncond, cfg_scale, step, total_steps)
-}
-
-sd_generate_image <- function(ctx_sexp, params) {
-    .Call(`_sd2R_sd_generate_image`, ctx_sexp, params)
-}
-
 sd_system_info_cpp <- function() {
     .Call(`_sd2R_sd_system_info_cpp`)
 }
@@ -149,16 +97,8 @@ sd_scheduler_name_cpp <- function(sched) {
     .Call(`_sd2R_sd_scheduler_name_cpp`, sched)
 }
 
-sd_create_upscaler <- function(esrgan_path, n_threads = 0L, offload_params_to_cpu = FALSE, direct = FALSE, tile_size = 0L) {
-    .Call(`_sd2R_sd_create_upscaler`, esrgan_path, n_threads, offload_params_to_cpu, direct, tile_size)
-}
-
-sd_upscale <- function(upscaler_sexp, image, upscale_factor) {
-    .Call(`_sd2R_sd_upscale`, upscaler_sexp, image, upscale_factor)
-}
-
-sd_convert_model <- function(input_path, output_path, output_type, vae_path = "", tensor_type_rules = "", convert_name = FALSE) {
-    .Call(`_sd2R_sd_convert_model`, input_path, output_path, output_type, vae_path, tensor_type_rules, convert_name)
+sd_generate_image <- function(ctx_sexp, params) {
+    .Call(`_sd2R_sd_generate_image`, ctx_sexp, params)
 }
 
 sd_generate_async <- function(ctx_sexp, params) {
@@ -171,5 +111,97 @@ sd_generate_poll <- function() {
 
 sd_generate_result <- function() {
     .Call(`_sd2R_sd_generate_result`)
+}
+
+sd_ctx_version_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_version_cpp`, ctx_sexp)
+}
+
+sd_ctx_latent_info_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_latent_info_cpp`, ctx_sexp)
+}
+
+sd_ctx_has_control_net_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_has_control_net_cpp`, ctx_sexp)
+}
+
+sd_ctx_supports_batch_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_supports_batch_cpp`, ctx_sexp)
+}
+
+sd_ctx_is_inpaint_model_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_is_inpaint_model_cpp`, ctx_sexp)
+}
+
+sd_ctx_supports_ref_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_supports_ref_cpp`, ctx_sexp)
+}
+
+sd_ctx_lora_apply_mode_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_lora_apply_mode_cpp`, ctx_sexp)
+}
+
+sd_ctx_lora_stats_cpp <- function(ctx_sexp) {
+    .Call(`_sd2R_sd_ctx_lora_stats_cpp`, ctx_sexp)
+}
+
+sd_encode_text_cpp <- function(ctx_sexp, prompt, clip_skip, width, height) {
+    .Call(`_sd2R_sd_encode_text_cpp`, ctx_sexp, prompt, clip_skip, width, height)
+}
+
+sd_encode_image_cpp <- function(ctx_sexp, image) {
+    .Call(`_sd2R_sd_encode_image_cpp`, ctx_sexp, image)
+}
+
+sd_decode_latent_cpp <- function(ctx_sexp, latent) {
+    .Call(`_sd2R_sd_decode_latent_cpp`, ctx_sexp, latent)
+}
+
+sd_sample_cpp <- function(ctx_sexp, init_latent, noise, cond, uncond, sample_method, scheduler, sample_steps, cfg_scale, eta, strength, custom_sigmas, mask_image, control_image, control_strength) {
+    .Call(`_sd2R_sd_sample_cpp`, ctx_sexp, init_latent, noise, cond, uncond, sample_method, scheduler, sample_steps, cfg_scale, eta, strength, custom_sigmas, mask_image, control_image, control_strength)
+}
+
+sd_sampler_sigmas_cpp <- function(ctx_sexp, scheduler, sample_method, sample_steps, width, height) {
+    .Call(`_sd2R_sd_sampler_sigmas_cpp`, ctx_sexp, scheduler, sample_method, sample_steps, width, height)
+}
+
+sd_sampler_begin_cpp <- function(ctx_sexp) {
+    invisible(.Call(`_sd2R_sd_sampler_begin_cpp`, ctx_sexp))
+}
+
+sd_sampler_end_cpp <- function(ctx_sexp) {
+    invisible(.Call(`_sd2R_sd_sampler_end_cpp`, ctx_sexp))
+}
+
+sd_noise_scale_cpp <- function(ctx_sexp, init_latent, noise, sigma0) {
+    .Call(`_sd2R_sd_noise_scale_cpp`, ctx_sexp, init_latent, noise, sigma0)
+}
+
+sd_inverse_noise_scale_cpp <- function(ctx_sexp, x_in, sigma_last) {
+    .Call(`_sd2R_sd_inverse_noise_scale_cpp`, ctx_sexp, x_in, sigma_last)
+}
+
+sd_denoise_step_cpp <- function(ctx_sexp, x_in, sigma, cond, uncond, cfg_scale, step, total_steps, sigma_next) {
+    .Call(`_sd2R_sd_denoise_step_cpp`, ctx_sexp, x_in, sigma, cond, uncond, cfg_scale, step, total_steps, sigma_next)
+}
+
+sd_euler_step_cpp <- function(x_in, den_in, sigma, sigma_next) {
+    .Call(`_sd2R_sd_euler_step_cpp`, x_in, den_in, sigma, sigma_next)
+}
+
+sd_preprocess_canny_cpp <- function(image, high_threshold, low_threshold, weak, strong, inverse) {
+    .Call(`_sd2R_sd_preprocess_canny_cpp`, image, high_threshold, low_threshold, weak, strong, inverse)
+}
+
+sd_create_upscaler <- function(esrgan_path, n_threads = 0L, offload_params_to_cpu = FALSE, direct = FALSE, tile_size = 0L) {
+    .Call(`_sd2R_sd_create_upscaler`, esrgan_path, n_threads, offload_params_to_cpu, direct, tile_size)
+}
+
+sd_upscale <- function(upscaler_sexp, image, upscale_factor) {
+    .Call(`_sd2R_sd_upscale`, upscaler_sexp, image, upscale_factor)
+}
+
+sd_convert_model <- function(input_path, output_path, output_type, vae_path = "", tensor_type_rules = "", convert_name = FALSE) {
+    .Call(`_sd2R_sd_convert_model`, input_path, output_path, output_type, vae_path, tensor_type_rules, convert_name)
 }
 
